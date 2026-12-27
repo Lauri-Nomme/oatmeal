@@ -124,6 +124,10 @@ pub struct Config {
     pub profile_max_bytes: u64,
     pub artifact_max_bytes: u64,
     pub artifact_cache_control: String,
+    pub artifact_signing_enabled: bool,
+    pub artifact_signing_key_file: PathBuf,
+    pub artifact_signing_key_id: String,
+    pub job_log_max_bytes: usize,
     pub blob_retention_days: u64,
     pub artifact_retention_days: u64,
     pub gc_interval_seconds: u64,
@@ -487,6 +491,17 @@ impl Config {
             "OATMEAL_ARTIFACT_CACHE_CONTROL",
             take(&mut m, "OATMEAL_ARTIFACT_CACHE_CONTROL")?,
         )?;
+        let artifact_signing_enabled = parse_bool(
+            "OATMEAL_ARTIFACT_SIGNING_ENABLED",
+            &take(&mut m, "OATMEAL_ARTIFACT_SIGNING_ENABLED")?,
+        )?;
+        let artifact_signing_key_file =
+            PathBuf::from(take(&mut m, "OATMEAL_ARTIFACT_SIGNING_KEY_FILE")?);
+        let artifact_signing_key_id = take(&mut m, "OATMEAL_ARTIFACT_SIGNING_KEY_ID")?;
+        let job_log_max_bytes = parse_usize(
+            "OATMEAL_JOB_LOG_MAX_BYTES",
+            &take(&mut m, "OATMEAL_JOB_LOG_MAX_BYTES")?,
+        )?;
         let blob_retention_days = parse_u64(
             "OATMEAL_BLOB_RETENTION_DAYS",
             &take(&mut m, "OATMEAL_BLOB_RETENTION_DAYS")?,
@@ -826,10 +841,20 @@ impl Config {
                 reason: "intervals must be > 0".into(),
             });
         }
+        if artifact_signing_enabled
+            && (artifact_signing_key_file.as_os_str().is_empty()
+                || artifact_signing_key_id.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid {
+                key: "OATMEAL_ARTIFACT_SIGNING_KEY_FILE/ID".into(),
+                reason: "required when artifact signing is enabled".into(),
+            });
+        }
         if blob_max_bytes == 0
             || profile_max_bytes == 0
             || artifact_max_bytes == 0
             || audit_max_detail_bytes == 0
+            || job_log_max_bytes == 0
         {
             return Err(ConfigError::Invalid {
                 key: "sizes".into(),
@@ -898,6 +923,10 @@ impl Config {
             profile_max_bytes,
             artifact_max_bytes,
             artifact_cache_control,
+            artifact_signing_enabled,
+            artifact_signing_key_file,
+            artifact_signing_key_id,
+            job_log_max_bytes,
             blob_retention_days,
             artifact_retention_days,
             gc_interval_seconds,

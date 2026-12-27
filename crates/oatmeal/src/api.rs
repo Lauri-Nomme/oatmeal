@@ -322,9 +322,19 @@ pub async fn capabilities(
             })
         })
         .collect();
+    let signing = match &state.signer {
+        Some(s) => json!({
+            "enabled": true,
+            "algorithm": "ed25519",
+            "key_id": s.key_id(),
+            "public_key": s.public_key_hex(),
+        }),
+        None => json!({"enabled": false}),
+    };
     Ok(Json(json!({
         "schema": "atl-aot/1",
         "version": crate::VERSION,
+        "signing": signing,
         "runtimes": runtimes,
         "limits": {
             "blob_max_bytes": state.cfg.blob_max_bytes,
@@ -632,7 +642,10 @@ fn artifact_response_json(
     bundle_sha: &str,
     size: i64,
     files: &Value,
+    signature: Option<&str>,
 ) -> Value {
+    let sig_value =
+        signature.map(|s| serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!(s)));
     json!({
         "status": "cached",
         "key": key,
@@ -640,6 +653,7 @@ fn artifact_response_json(
         "artifact_sha256": format!("sha256:{bundle_sha}"),
         "size": size,
         "files": files,
+        "signature": sig_value,
     })
 }
 
@@ -835,13 +849,13 @@ pub async fn compile(
     let key = compute_cache_key(&normalized, &runtime_rec);
 
     // Cache hit?
-    let cached: Option<(String, i64, Value)> = sqlx::query_as(
-        "SELECT bundle_sha256, bundle_size, files FROM artifacts WHERE cache_key=$1 AND state='committed'",
+    let cached: Option<(String, i64, Value, Option<String>)> = sqlx::query_as(
+        "SELECT bundle_sha256, bundle_size, files, signature FROM artifacts WHERE cache_key=$1 AND state='committed'",
     )
     .bind(&key)
     .fetch_optional(&state.pool)
     .await?;
-    if let Some((bundle_sha, size, files)) = cached {
+    if let Some((bundle_sha, size, files, signature)) = cached {
         sqlx::query("UPDATE artifacts SET last_access_at=clock_timestamp() WHERE cache_key=$1")
             .bind(&key)
             .execute(&state.pool)
@@ -860,7 +874,14 @@ pub async fn compile(
             json!({"appid": normalized.app.appid}),
         )
         .await?;
-        let body = artifact_response_json(&state, &key, &bundle_sha, size, &files);
+        let body = artifact_response_json(
+            &state,
+            &key,
+            &bundle_sha,
+            size,
+            &files,
+            signature.as_deref(),
+        );
         return Ok((StatusCode::OK, Json(body)).into_response());
     }
 
@@ -895,14 +916,21 @@ pub async fn compile(
         if let Some((job_id, job_state, result_key)) = existing {
             if job_state == "succeeded" {
                 if let Some(rk) = result_key {
-                    let row: Option<(String, i64, Value)> = sqlx::query_as(
-                        "SELECT bundle_sha256, bundle_size, files FROM artifacts WHERE cache_key=$1 AND state='committed'",
+                    let row: Option<(String, i64, Value, Option<String>)> = sqlx::query_as(
+                        "SELECT bundle_sha256, bundle_size, files, signature FROM artifacts WHERE cache_key=$1 AND state='committed'",
                     )
                     .bind(&rk)
                     .fetch_optional(&state.pool)
                     .await?;
-                    if let Some((bundle_sha, size, files)) = row {
-                        let body = artifact_response_json(&state, &rk, &bundle_sha, size, &files);
+                    if let Some((bundle_sha, size, files, signature)) = row {
+                        let body = artifact_response_json(
+                            &state,
+                            &rk,
+                            &bundle_sha,
+                            size,
+                            &files,
+                            signature.as_deref(),
+                        );
                         return Ok((StatusCode::OK, Json(body)).into_response());
                     }
                 }
@@ -1363,6 +1391,71 @@ pub async fn blob_get(
     Ok(resp)
 }
 
+pub async fn job_attempts_get(
+    State(state): State<Arc<AppState>>,
+    Extension(RequestId(req_id)): Extension<RequestId>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let ip = client_ip(peer);
+    let ua = user_agent(&headers);
+    let actor = actor_ctx(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
+    let id: Uuid = id
+        .parse()
+        .map_err(|_| ApiError::bad_request("invalid job id"))?;
+    let owner: Option<(String,)> =
+        sqlx::query_as("SELECT requested_by FROM compile_jobs WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some((requested_by,)) = owner else {
+        return Err(ApiError::not_found("job not found"));
+    };
+    if requested_by != actor.name && !actor.admin {
+        return Err(ApiError::forbidden("job belongs to another actor"));
+    }
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT attempt, worker_id, state, error_code, error_message, exit_code, signal,
+                started_at, finished_at, wall_ms, cpu_user_ms, cpu_sys_ms, max_rss_kb,
+                stdout_bytes, stderr_bytes, stdout, stderr, stdout_truncated, stderr_truncated
+         FROM job_attempts WHERE job_id=$1 ORDER BY attempt ASC",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?;
+    let attempts: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            let started: DateTime<Utc> = r.get("started_at");
+            let finished: DateTime<Utc> = r.get("finished_at");
+            json!({
+                "attempt": r.get::<i32, _>("attempt"),
+                "worker_id": r.get::<String, _>("worker_id"),
+                "state": r.get::<String, _>("state"),
+                "error_code": r.get::<Option<String>, _>("error_code"),
+                "error_message": r.get::<Option<String>, _>("error_message"),
+                "exit_code": r.get::<Option<i32>, _>("exit_code"),
+                "signal": r.get::<Option<i32>, _>("signal"),
+                "started_at": started,
+                "finished_at": finished,
+                "wall_ms": r.get::<i64, _>("wall_ms"),
+                "cpu_user_ms": r.get::<i64, _>("cpu_user_ms"),
+                "cpu_sys_ms": r.get::<i64, _>("cpu_sys_ms"),
+                "max_rss_kb": r.get::<i64, _>("max_rss_kb"),
+                "stdout_bytes": r.get::<i64, _>("stdout_bytes"),
+                "stderr_bytes": r.get::<i64, _>("stderr_bytes"),
+                "stdout": r.get::<String, _>("stdout"),
+                "stderr": r.get::<String, _>("stderr"),
+                "stdout_truncated": r.get::<bool, _>("stdout_truncated"),
+                "stderr_truncated": r.get::<bool, _>("stderr_truncated"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({"job_id": id, "attempts": attempts})))
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health/live", get(health_live))
@@ -1374,6 +1467,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/compile", axum::routing::post(compile))
         .route("/v1/jobs/{id}", get(job_get).delete(job_delete))
+        .route("/v1/jobs/{id}/attempts", get(job_attempts_get))
         .route("/v1/artifacts/{key}", get(artifact_get))
         .layer(middleware::from_fn_with_state(
             state.clone(),

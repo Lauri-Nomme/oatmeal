@@ -153,6 +153,15 @@ documented reset. High-cardinality per-app/runtime reporting is via audit/logs/D
 - `OATMEAL_COLLECTD_MODE=none` disables network/socket emission but keeps internal counters for
   logs/health/tests; `OATMEAL_METRICS_ENABLED=false` disables the metrics subsystem entirely.
 
+## 3a. Job diagnostics
+
+Captured worker sandbox stdout and stderr (bounded per stream by `OATMEAL_JOB_LOG_MAX_BYTES`, with
+`stdout_truncated`/`stderr_truncated` flags and original byte counts) and resource usage are stored
+per attempt in `job_attempts`: exit code/signal, wall time, CPU user/sys time, max RSS and error
+code/message. Rows are inserted in the same transaction as the job state transition and are
+available to the submitting actor/admin at `GET /aot/v1/jobs/{id}/attempts` and in PostgreSQL for
+analysis.
+
 ## 4. Health / readiness and graceful behavior
 
 - `GET /health/live` — 200 if process/event loop alive; not tied to DB/CAS/collectd.

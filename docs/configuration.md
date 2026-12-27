@@ -77,7 +77,7 @@ in `.env.example` / deployment units, not in code defaults.
 | `OATMEAL_DB_STARTUP_TIMEOUT_SECONDS` | `60` | Startup connection/readiness retry window. |
 | `OATMEAL_DB_RETRY_BASE_MS` | `100` | Reconnect backoff base. |
 | `OATMEAL_DB_RETRY_MAX_MS` | `5000` | Reconnect backoff cap. |
-| `OATMEAL_DB_SCHEMA_VERSION` | `1` | Expected migration version checked at startup/readiness. |
+| `OATMEAL_DB_SCHEMA_VERSION` | `2` | Expected migration version checked at startup/readiness. |
 | `OATMEAL_DB_APP_NAME` | `oatmeal` | `application_name` for Postgres observability. |
 | `OATMEAL_DB_LISTEN_CHANNEL` | `oatmeal_jobs` | PostgreSQL NOTIFY/LISTEN channel for job wakeups. |
 
@@ -99,6 +99,10 @@ in `.env.example` / deployment units, not in code defaults.
 | `OATMEAL_PROFILE_MAX_BYTES` | `16777216` | Max profile size (matches manager limit 16 MiB). |
 | `OATMEAL_ARTIFACT_MAX_BYTES` | `536870912` | Max accepted/generated bundle size. |
 | `OATMEAL_ARTIFACT_CACHE_CONTROL` | `private, max-age=31536000, immutable` | `Cache-Control` header for immutable artifact downloads. |
+| `OATMEAL_ARTIFACT_SIGNING_ENABLED` | `false` | Enable detached Ed25519 signature (`manifest.sig`) over artifact `manifest.json`. |
+| `OATMEAL_ARTIFACT_SIGNING_KEY_FILE` | (empty) | Required when signing is enabled: 32-byte Ed25519 seed as 64 hex chars (file mode 0600). |
+| `OATMEAL_ARTIFACT_SIGNING_KEY_ID` | (empty) | Required when signing is enabled: key identifier included in signatures/capabilities. |
+| `OATMEAL_JOB_LOG_MAX_BYTES` | `1048576` | Max captured stdout/stderr bytes per stream per attempt retained in `job_attempts`. |
 | `OATMEAL_BLOB_RETENTION_DAYS` | `30` | Unreferenced blob retention/GC threshold. |
 | `OATMEAL_ARTIFACT_RETENTION_DAYS` | `90` | Artifact retention unless pinned/accessed (GC policy). |
 | `OATMEAL_GC_INTERVAL_SECONDS` | `300` | GC loop interval. |

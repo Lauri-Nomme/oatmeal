@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 use crate::cas::Cas;
 use crate::metrics::Metrics;
 use crate::runtime;
+use crate::signing::ArtifactSigner;
 
 pub struct AppState {
     pub cfg: Arc<Config>,
@@ -18,6 +19,7 @@ pub struct AppState {
     pub tokens: Arc<BTreeMap<String, Actor>>,
     pub upload_slots: Arc<Semaphore>,
     pub metrics: Arc<Metrics>,
+    pub signer: Option<Arc<ArtifactSigner>>,
 }
 
 impl AppState {
@@ -26,6 +28,7 @@ impl AppState {
         pool: PgPool,
         cas: Cas,
         metrics: Arc<Metrics>,
+        signer: Option<Arc<ArtifactSigner>>,
     ) -> anyhow::Result<Arc<Self>> {
         let tokens = match cfg.auth_mode {
             AuthMode::Bearer => {
@@ -60,6 +63,7 @@ impl AppState {
         Ok(Arc::new(Self {
             upload_slots,
             metrics,
+            signer,
             tokens: Arc::new(tokens),
             cfg: Arc::new(cfg),
             pool,

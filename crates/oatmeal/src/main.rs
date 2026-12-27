@@ -8,6 +8,7 @@ mod gc;
 mod logging;
 mod metrics;
 mod runtime;
+mod signing;
 mod state;
 mod worker;
 
@@ -46,10 +47,35 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     let metrics = metrics::Metrics::new(&cfg);
     let _exporter = metrics::spawn_exporter(Arc::new(cfg.clone()), pool.clone(), metrics.clone());
     audit::ensure_partitions(&pool, &cfg).await;
-    let state = AppState::new(cfg.clone(), pool.clone(), cas, metrics.clone()).await?;
+    let signer = if cfg.artifact_signing_enabled {
+        Some(Arc::new(
+            signing::ArtifactSigner::load(
+                &cfg.artifact_signing_key_file,
+                &cfg.artifact_signing_key_id,
+            )
+            .map_err(|e| anyhow::anyhow!("artifact signing configuration: {e}"))?,
+        ))
+    } else {
+        None
+    };
+    if let Some(s) = &signer {
+        tracing::info!(
+            key_id = s.key_id(),
+            public_key = %s.public_key_hex(),
+            "artifact signing enabled"
+        );
+    }
+    let state = AppState::new(
+        cfg.clone(),
+        pool.clone(),
+        cas,
+        metrics.clone(),
+        signer.clone(),
+    )
+    .await?;
 
     let cfg_arc = Arc::new(cfg.clone());
-    let workers = worker::spawn(pool.clone(), cfg_arc, state.cas.clone(), metrics);
+    let workers = worker::spawn(pool.clone(), cfg_arc, state.cas.clone(), metrics, signer);
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     // Health endpoints are served by every role (API and worker) for probes; the API routes

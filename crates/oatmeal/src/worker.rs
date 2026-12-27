@@ -1,5 +1,6 @@
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,6 @@ use oatmeal_core::profile::{normalize_profile, ProfileKind};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
@@ -24,6 +24,7 @@ use crate::cas::Cas;
 use crate::gc;
 use crate::metrics::Metrics;
 use crate::runtime;
+use crate::signing::ArtifactSigner;
 
 #[derive(Debug, Clone)]
 struct ClaimedJob {
@@ -76,6 +77,23 @@ struct CompiledArtifact {
     bundle_sha256: String,
     bundle_size: u64,
     files: Value,
+    signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AttemptDiagnostics {
+    stdout: String,
+    stderr: String,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    wall_ms: i64,
+    cpu_user_ms: i64,
+    cpu_sys_ms: i64,
+    max_rss_kb: i64,
 }
 
 fn log_tail(bytes: &[u8], max: usize) -> String {
@@ -524,6 +542,130 @@ fn set_rlimit(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) -> std:
     Ok(())
 }
 
+fn read_limited<R: std::io::Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool, u64) {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    let mut total: u64 = 0;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if out.len() < max_bytes {
+                    let take = (max_bytes - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (out, truncated, total)
+}
+
+fn clean_log(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\0', "")
+}
+
+fn proc_descendants(root: i32) -> Vec<i32> {
+    let mut children: std::collections::BTreeMap<i32, Vec<i32>> = std::collections::BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for entry in rd.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(close) = stat.rfind(')') else {
+                continue;
+            };
+            let rest = stat[close + 1..].trim_start();
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            let Some(ppid_s) = fields.next() else {
+                continue;
+            };
+            if let Ok(ppid) = ppid_s.parse::<i32>() {
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        if let Some(kids) = children.get(&pid) {
+            for &k in kids {
+                out.push(k);
+                stack.push(k);
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
+fn kill_process_tree(root: i32) {
+    if root <= 1 {
+        return;
+    }
+    for pid in proc_descendants(root) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    unsafe {
+        libc::kill(root, libc::SIGKILL);
+    }
+}
+
+#[derive(Debug)]
+struct WaitInfo {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    success: bool,
+    cpu_user_ms: i64,
+    cpu_sys_ms: i64,
+    max_rss_kb: i64,
+}
+
+fn wait_for_child(pid: i32) -> Result<WaitInfo, String> {
+    let mut status: libc::c_int = 0;
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
+    if rc < 0 {
+        return Err(format!("wait4 failed: {}", std::io::Error::last_os_error()));
+    }
+    let exited = libc::WIFEXITED(status);
+    let signaled = libc::WIFSIGNALED(status);
+    let exit_code = if exited {
+        Some(libc::WEXITSTATUS(status))
+    } else {
+        None
+    };
+    let signal = if signaled {
+        Some(libc::WTERMSIG(status))
+    } else {
+        None
+    };
+    let timeval_ms =
+        |tv: libc::timeval| -> i64 { tv.tv_sec as i64 * 1000 + tv.tv_usec as i64 / 1000 };
+    Ok(WaitInfo {
+        exit_code,
+        signal,
+        success: exited && exit_code == Some(0),
+        cpu_user_ms: timeval_ms(ru.ru_utime),
+        cpu_sys_ms: timeval_ms(ru.ru_stime),
+        max_rss_kb: ru.ru_maxrss as i64,
+    })
+}
+
 async fn run_compile(
     cfg: &Config,
     cas: &Cas,
@@ -532,83 +674,103 @@ async fn run_compile(
     cancel: &Notify,
     workdir: &Path,
     logical_root: &str,
-) -> Result<(PathBuf, PathBuf, String), CompileFailure> {
-    let apk_path = cas.blob_path(&job.apk_sha256);
-    let profile_bytes = tokio::fs::read(cas.blob_path(&job.profile_sha256))
-        .await
-        .map_err(|e| CompileFailure::new("storage_error", format!("read profile blob: {e}")))?;
-    let apk_bytes = tokio::fs::read(&apk_path)
-        .await
-        .map_err(|e| CompileFailure::new("storage_error", format!("read apk blob: {e}")))?;
-    let crc_map = apk::dex_crc_map(&apk_bytes)
-        .map_err(|e| CompileFailure::new("invalid_apk", e.to_string()))?;
-    let kind = match job.manifest.profile.kind.as_str() {
-        "baseline" => ProfileKind::Baseline,
-        _ => ProfileKind::Profile,
-    };
-    let normalized_profile =
-        normalize_profile(&profile_bytes, &crc_map, kind, cfg.profile_max_bytes)
-            .map_err(|e| CompileFailure::new("invalid_profile", e.to_string()))?;
-    let profile_path = workdir.join("profile.prof");
-    tokio::fs::write(&profile_path, &normalized_profile)
-        .await
-        .map_err(|e| CompileFailure::new("io_error", format!("write profile: {e}")))?;
+) -> (
+    Result<(PathBuf, PathBuf, String), CompileFailure>,
+    AttemptDiagnostics,
+) {
+    let start = std::time::Instant::now();
+    let mut diag = AttemptDiagnostics::default();
 
-    let base = job.dex_path.trim_start_matches('/').replace('/', "@") + "@classes.dex";
-    let oat_host = workdir.join(&base);
-    let vdex_host = workdir.join(art_cache_name(&job.dex_path, "vdex"));
-    let _ = std::fs::remove_file(&oat_host);
-    let _ = std::fs::remove_file(&vdex_host);
+    let prep = async {
+        let apk_path = cas.blob_path(&job.apk_sha256);
+        let profile_bytes = tokio::fs::read(cas.blob_path(&job.profile_sha256))
+            .await
+            .map_err(|e| CompileFailure::new("storage_error", format!("read profile blob: {e}")))?;
+        let apk_bytes = tokio::fs::read(&apk_path)
+            .await
+            .map_err(|e| CompileFailure::new("storage_error", format!("read apk blob: {e}")))?;
+        let crc_map = apk::dex_crc_map(&apk_bytes)
+            .map_err(|e| CompileFailure::new("invalid_apk", e.to_string()))?;
+        let kind = match job.manifest.profile.kind.as_str() {
+            "baseline" => ProfileKind::Baseline,
+            _ => ProfileKind::Profile,
+        };
+        let normalized_profile =
+            normalize_profile(&profile_bytes, &crc_map, kind, cfg.profile_max_bytes)
+                .map_err(|e| CompileFailure::new("invalid_profile", e.to_string()))?;
+        let profile_path = workdir.join("profile.prof");
+        tokio::fs::write(&profile_path, &normalized_profile)
+            .await
+            .map_err(|e| CompileFailure::new("io_error", format!("write profile: {e}")))?;
 
-    let root_dir = cfg.work_dir.join(format!("job-{}-root", job.id));
-    let _ = std::fs::remove_dir_all(&root_dir);
-    let (program, args): (String, Vec<String>) = match cfg.sandbox_mode {
-        SandboxMode::Bwrap => {
-            let a = build_sandbox_args(cfg, runtime_rec, job, &apk_path, workdir, logical_root);
-            (cfg.sandbox_bwrap_bin.to_string_lossy().to_string(), a)
-        }
-        SandboxMode::Unshare => {
-            let all = build_unshare_invocation(
-                cfg,
-                runtime_rec,
-                job,
-                &apk_path,
-                workdir,
-                &root_dir,
-                logical_root,
-            )
-            .map_err(|e| CompileFailure::new("sandbox_setup_failed", e.to_string()))?;
-            let mut it = all.into_iter();
-            let program = it
-                .next()
-                .ok_or_else(|| CompileFailure::new("sandbox_setup_failed", "empty command"))?;
-            (program, it.collect())
-        }
-        SandboxMode::None => {
-            let runtime_host = Path::new(&runtime_rec.source_path);
-            let boot = format!(
-                "{}/lib/art/../java/dex/art/oat/boot.art",
-                runtime_host.to_string_lossy().trim_end_matches('/')
-            );
-            let dex2oat = runtime_host
-                .join("bin/dex2oat-nr")
-                .to_string_lossy()
-                .to_string();
-            let a = vec![
-                format!("--dex-file={}", apk_path.to_string_lossy()),
-                format!("--oat-file={}", oat_host.to_string_lossy()),
-                format!("--profile-file={}", profile_path.to_string_lossy()),
-                "--instruction-set=arm".into(),
-                format!(
-                    "--instruction-set-features={}",
-                    runtime_rec.instruction_features
-                ),
-                "--host".into(),
-                format!("--boot-image={boot}"),
-            ];
-            (dex2oat, a)
+        let base = job.dex_path.trim_start_matches('/').replace('/', "@") + "@classes.dex";
+        let oat_host = workdir.join(&base);
+        let vdex_host = workdir.join(art_cache_name(&job.dex_path, "vdex"));
+        let _ = std::fs::remove_file(&oat_host);
+        let _ = std::fs::remove_file(&vdex_host);
+
+        let root_dir = cfg.work_dir.join(format!("job-{}-root", job.id));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let (program, args): (String, Vec<String>) = match cfg.sandbox_mode {
+            SandboxMode::Bwrap => {
+                let a = build_sandbox_args(cfg, runtime_rec, job, &apk_path, workdir, logical_root);
+                (cfg.sandbox_bwrap_bin.to_string_lossy().to_string(), a)
+            }
+            SandboxMode::Unshare => {
+                let all = build_unshare_invocation(
+                    cfg,
+                    runtime_rec,
+                    job,
+                    &apk_path,
+                    workdir,
+                    &root_dir,
+                    logical_root,
+                )
+                .map_err(|e| CompileFailure::new("sandbox_setup_failed", e.to_string()))?;
+                let mut it = all.into_iter();
+                let program = it
+                    .next()
+                    .ok_or_else(|| CompileFailure::new("sandbox_setup_failed", "empty command"))?;
+                (program, it.collect())
+            }
+            SandboxMode::None => {
+                let runtime_host = Path::new(&runtime_rec.source_path);
+                let boot = format!(
+                    "{}/lib/art/../java/dex/art/oat/boot.art",
+                    runtime_host.to_string_lossy().trim_end_matches('/')
+                );
+                let dex2oat = runtime_host
+                    .join("bin/dex2oat-nr")
+                    .to_string_lossy()
+                    .to_string();
+                let a = vec![
+                    format!("--dex-file={}", apk_path.to_string_lossy()),
+                    format!("--oat-file={}", oat_host.to_string_lossy()),
+                    format!("--profile-file={}", profile_path.to_string_lossy()),
+                    "--instruction-set=arm".into(),
+                    format!(
+                        "--instruction-set-features={}",
+                        runtime_rec.instruction_features
+                    ),
+                    "--host".into(),
+                    format!("--boot-image={boot}"),
+                ];
+                (dex2oat, a)
+            }
+        };
+        Ok::<_, CompileFailure>((apk_path, profile_path, oat_host, vdex_host, program, args))
+    }
+    .await;
+
+    let (apk_path, profile_path, oat_host, vdex_host, program, args) = match prep {
+        Ok(v) => v,
+        Err(e) => {
+            diag.wall_ms = start.elapsed().as_millis() as i64;
+            return (Err(e), diag);
         }
     };
+    let _ = (&apk_path, &profile_path);
+
     let cancel_fut = cancel.notified();
     tokio::pin!(cancel_fut);
     let cpu_limit = cfg.worker_cpu_limit_seconds;
@@ -618,8 +780,7 @@ async fn run_compile(
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     if cfg.sandbox_mode != SandboxMode::None {
         unsafe {
             cmd.pre_exec(move || {
@@ -641,43 +802,134 @@ async fn run_compile(
             });
         }
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| CompileFailure::new("sandbox_spawn_failed", format!("spawn sandbox: {e}")))?;
-    let wait_fut = child.wait_with_output();
-    tokio::pin!(wait_fut);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            diag.wall_ms = start.elapsed().as_millis() as i64;
+            return (
+                Err(CompileFailure::new(
+                    "sandbox_spawn_failed",
+                    format!("spawn sandbox: {e}"),
+                )),
+                diag,
+            );
+        }
+    };
+    let pid = child.id() as i32;
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    drop(child);
+
+    let max_log = cfg.job_log_max_bytes;
+    let stdout_task = tokio::task::spawn_blocking(move || read_limited(stdout_pipe, max_log));
+    let stderr_task = tokio::task::spawn_blocking(move || read_limited(stderr_pipe, max_log));
+    let wait_task = tokio::task::spawn_blocking(move || wait_for_child(pid));
+    tokio::pin!(wait_task);
+
     let timeout = Duration::from_secs(cfg.dex2oat_timeout_seconds.max(1));
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
-    let output = tokio::select! {
-        out = &mut wait_fut => out.map_err(|e| CompileFailure::new("compile_error", format!("wait dex2oat: {e}")))?,
-        _ = sleep => {
-            return Err(CompileFailure::new("timeout", "dex2oat timed out"));
+    let mut forced_failure: Option<CompileFailure> = None;
+    let wait_join = tokio::select! {
+        res = &mut wait_task => res,
+        _ = &mut sleep => {
+            kill_process_tree(pid);
+            forced_failure = Some(CompileFailure::new("timeout", "dex2oat timed out"));
+            (&mut wait_task).await
         }
         _ = &mut cancel_fut => {
-            return Err(CompileFailure::canceled());
+            kill_process_tree(pid);
+            forced_failure = Some(CompileFailure::canceled());
+            (&mut wait_task).await
         }
     };
-    if !output.status.success() {
-        let tail = log_tail(&output.stdout, 800) + "\n" + &log_tail(&output.stderr, 800);
-        return Err(CompileFailure::new(
-            "dex2oat_failed",
-            format!("dex2oat exited with {}: {}", output.status, tail.trim()),
-        ));
+
+    let (out_bytes, out_trunc, out_total) = stdout_task.await.unwrap_or((Vec::new(), false, 0));
+    let (err_bytes, err_trunc, err_total) = stderr_task.await.unwrap_or((Vec::new(), false, 0));
+    diag.stdout = clean_log(&out_bytes);
+    diag.stderr = clean_log(&err_bytes);
+    diag.stdout_truncated = out_trunc;
+    diag.stderr_truncated = err_trunc;
+    diag.stdout_bytes = out_total;
+    diag.stderr_bytes = err_total;
+    diag.wall_ms = start.elapsed().as_millis() as i64;
+
+    let wait_result = match wait_join {
+        Ok(Ok(info)) => {
+            diag.exit_code = info.exit_code;
+            diag.signal = info.signal;
+            diag.cpu_user_ms = info.cpu_user_ms;
+            diag.cpu_sys_ms = info.cpu_sys_ms;
+            diag.max_rss_kb = info.max_rss_kb;
+            Ok(info)
+        }
+        Ok(Err(e)) => Err(CompileFailure::new("compile_error", e)),
+        Err(e) => Err(CompileFailure::new(
+            "compile_error",
+            format!("wait task: {e}"),
+        )),
+    };
+
+    if let Some(failure) = forced_failure {
+        return (Err(failure), diag);
     }
-    let oat_meta = tokio::fs::metadata(&oat_host)
-        .await
-        .map_err(|_| CompileFailure::new("missing_output", "dex2oat produced no .dex output"))?;
-    let vdex_meta = tokio::fs::metadata(&vdex_host)
-        .await
-        .map_err(|_| CompileFailure::new("missing_output", "dex2oat produced no .vdex output"))?;
+    let info = match wait_result {
+        Ok(i) => i,
+        Err(e) => return (Err(e), diag),
+    };
+    if !info.success {
+        let tail = format!(
+            "{}\n{}",
+            log_tail(diag.stdout.as_bytes(), 800),
+            log_tail(diag.stderr.as_bytes(), 800)
+        );
+        let status = match (info.exit_code, info.signal) {
+            (Some(c), _) => format!("exit code {c}"),
+            (_, Some(s)) => format!("signal {s}"),
+            _ => "unknown status".into(),
+        };
+        return (
+            Err(CompileFailure::new(
+                "dex2oat_failed",
+                format!("dex2oat failed ({status}): {}", tail.trim()),
+            )),
+            diag,
+        );
+    }
+    let oat_meta = match tokio::fs::metadata(&oat_host).await {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                Err(CompileFailure::new(
+                    "missing_output",
+                    "dex2oat produced no .dex output",
+                )),
+                diag,
+            )
+        }
+    };
+    let vdex_meta = match tokio::fs::metadata(&vdex_host).await {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                Err(CompileFailure::new(
+                    "missing_output",
+                    "dex2oat produced no .vdex output",
+                )),
+                diag,
+            )
+        }
+    };
     if oat_meta.len() == 0 || vdex_meta.len() == 0 {
-        return Err(CompileFailure::new(
-            "empty_output",
-            "dex2oat produced empty output",
-        ));
+        return (
+            Err(CompileFailure::new(
+                "empty_output",
+                "dex2oat produced empty output",
+            )),
+            diag,
+        );
     }
-    Ok((vdex_host, oat_host, base))
+    (Ok((vdex_host, oat_host, String::new())), diag)
 }
 
 fn build_artifact_bundle(
@@ -687,7 +939,8 @@ fn build_artifact_bundle(
     vdex_path: &Path,
     oat_path: &Path,
     cfg: &Config,
-) -> anyhow::Result<(Vec<u8>, Value)> {
+    signer: Option<&ArtifactSigner>,
+) -> anyhow::Result<(Vec<u8>, Value, Option<String>)> {
     let vdex = std::fs::read(vdex_path)?;
     let oat = std::fs::read(oat_path)?;
     let vdex_name = art_cache_name(&job.dex_path, "vdex");
@@ -723,14 +976,24 @@ fn build_artifact_bundle(
     });
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
+    let signature_json = if let Some(s) = signer {
+        let envelope = s.sign_manifest(&manifest_bytes);
+        Some(crate::signing::envelope_json(&envelope)?)
+    } else {
+        None
+    };
+
     let mut tar_buf = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut tar_buf);
-        for (name, data) in [
-            ("manifest.json".to_string(), manifest_bytes.as_slice()),
-            (vdex_name, vdex.as_slice()),
-            (dex_name, oat.as_slice()),
-        ] {
+        let mut entries: Vec<(String, &[u8])> =
+            vec![("manifest.json".to_string(), manifest_bytes.as_slice())];
+        if let Some(sig) = signature_json.as_deref() {
+            entries.push(("manifest.sig".to_string(), sig.as_bytes()));
+        }
+        entries.push((vdex_name, vdex.as_slice()));
+        entries.push((dex_name, oat.as_slice()));
+        for (name, data) in entries {
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
             header.set_mode(0o644);
@@ -745,7 +1008,60 @@ fn build_artifact_bundle(
     let level = 3;
     let compressed = zstd::stream::encode_all(&tar_buf[..], level)?;
     let _ = cfg;
-    Ok((compressed, files_json))
+    Ok((compressed, files_json, signature_json))
+}
+
+async fn insert_attempt<'e, E>(
+    executor: E,
+    cfg: &Config,
+    job: &ClaimedJob,
+    attempt_state: &str,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+    diag: &AttemptDiagnostics,
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query(
+        "INSERT INTO job_attempts (
+             job_id, attempt, worker_id, state, error_code, error_message, exit_code, signal,
+             started_at, finished_at, wall_ms, cpu_user_ms, cpu_sys_ms, max_rss_kb,
+             stdout_bytes, stderr_bytes, stdout, stderr, stdout_truncated, stderr_truncated)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,
+                 clock_timestamp() - ($9::bigint * interval '1 millisecond'), clock_timestamp(),
+                 $9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+         ON CONFLICT (job_id, attempt) DO UPDATE SET
+             worker_id=EXCLUDED.worker_id, state=EXCLUDED.state,
+             error_code=EXCLUDED.error_code, error_message=EXCLUDED.error_message,
+             exit_code=EXCLUDED.exit_code, signal=EXCLUDED.signal,
+             finished_at=EXCLUDED.finished_at, wall_ms=EXCLUDED.wall_ms,
+             cpu_user_ms=EXCLUDED.cpu_user_ms, cpu_sys_ms=EXCLUDED.cpu_sys_ms,
+             max_rss_kb=EXCLUDED.max_rss_kb, stdout_bytes=EXCLUDED.stdout_bytes,
+             stderr_bytes=EXCLUDED.stderr_bytes, stdout=EXCLUDED.stdout, stderr=EXCLUDED.stderr,
+             stdout_truncated=EXCLUDED.stdout_truncated, stderr_truncated=EXCLUDED.stderr_truncated",
+    )
+    .bind(job.id)
+    .bind(job.attempts)
+    .bind(&cfg.worker_id)
+    .bind(attempt_state)
+    .bind(error_code)
+    .bind(error_message)
+    .bind(diag.exit_code)
+    .bind(diag.signal)
+    .bind(diag.wall_ms.max(0))
+    .bind(diag.cpu_user_ms.max(0))
+    .bind(diag.cpu_sys_ms.max(0))
+    .bind(diag.max_rss_kb.max(0))
+    .bind(diag.stdout_bytes.min(i64::MAX as u64) as i64)
+    .bind(diag.stderr_bytes.min(i64::MAX as u64) as i64)
+    .bind(&diag.stdout)
+    .bind(&diag.stderr)
+    .bind(diag.stdout_truncated)
+    .bind(diag.stderr_truncated)
+    .execute(executor)
+    .await?;
+    Ok(())
 }
 
 async fn complete_success(
@@ -754,6 +1070,7 @@ async fn complete_success(
     cas: &Cas,
     job: &ClaimedJob,
     artifact: &CompiledArtifact,
+    diag: &AttemptDiagnostics,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     let owner: Option<(String, Option<String>, String, String)> = sqlx::query_as(
@@ -774,8 +1091,9 @@ async fn complete_success(
     let manifest_sha = sha256_hex(&serde_json::to_vec(&job.manifest)?);
     sqlx::query(
         "INSERT INTO artifacts (cache_key, runtime_fingerprint, manifest, manifest_sha256, bundle_sha256,
-                                bundle_size, bundle_storage_key, files, created_by_job, last_access_at, state)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),'committed')
+                                bundle_size, bundle_storage_key, files, created_by_job, last_access_at,
+                                state, signature)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),'committed',$10)
          ON CONFLICT (cache_key) DO NOTHING",
     )
     .bind(&artifact.cache_key)
@@ -787,6 +1105,7 @@ async fn complete_success(
     .bind(Cas::artifact_key(&artifact.cache_key))
     .bind(&artifact.files)
     .bind(job.id)
+    .bind(artifact.signature.as_deref())
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -800,6 +1119,7 @@ async fn complete_success(
     .bind(&artifact.cache_key)
     .execute(&mut *tx)
     .await?;
+    insert_attempt(&mut *tx, cfg, job, "succeeded", None, None, diag).await?;
     let audit = AuditEntry {
         request_id: None,
         actor: format!("worker:{}", cfg.worker_id),
@@ -809,7 +1129,15 @@ async fn complete_success(
         outcome: "ok".into(),
         source_ip: None,
         user_agent: None,
-        details: json!({"cache_key": artifact.cache_key, "attempts": job.attempts}),
+        details: json!({
+            "cache_key": artifact.cache_key,
+            "attempts": job.attempts,
+            "wall_ms": diag.wall_ms,
+            "max_rss_kb": diag.max_rss_kb,
+            "cpu_user_ms": diag.cpu_user_ms,
+            "cpu_sys_ms": diag.cpu_sys_ms,
+            "signed": artifact.signature.is_some(),
+        }),
     };
     if let Err(e) = write_audit(&mut *tx, cfg.audit_max_detail_bytes, audit).await {
         tracing::error!(error = %e, "audit insert failed in job completion");
@@ -827,6 +1155,7 @@ async fn complete_failure(
     cfg: &Config,
     job: &ClaimedJob,
     failure: &CompileFailure,
+    diag: &AttemptDiagnostics,
 ) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     let row: Option<(i32, i32, bool, String)> = sqlx::query_as(
@@ -880,6 +1209,17 @@ async fn complete_failure(
     .bind(backoff)
     .execute(&mut *tx)
     .await?;
+    let attempt_state = if canceled { "canceled" } else { "failed" };
+    insert_attempt(
+        &mut *tx,
+        cfg,
+        job,
+        attempt_state,
+        Some(failure.code),
+        Some(&failure.message),
+        diag,
+    )
+    .await?;
     let audit = AuditEntry {
         request_id: None,
         actor: format!("worker:{}", cfg.worker_id),
@@ -899,7 +1239,13 @@ async fn complete_failure(
         },
         source_ip: None,
         user_agent: None,
-        details: json!({"code": failure.code, "attempts": attempts, "max_attempts": max_attempts}),
+        details: json!({
+            "code": failure.code,
+            "attempts": attempts,
+            "max_attempts": max_attempts,
+            "wall_ms": diag.wall_ms,
+            "max_rss_kb": diag.max_rss_kb,
+        }),
     };
     if let Err(e) = write_audit(&mut *tx, cfg.audit_max_detail_bytes, audit).await {
         tracing::error!(error = %e, "audit insert failed in job failure");
@@ -916,14 +1262,16 @@ async fn process_job(
     cfg: Arc<Config>,
     cas: Arc<Cas>,
     metrics: Arc<Metrics>,
+    signer: Option<Arc<ArtifactSigner>>,
     mut job: ClaimedJob,
 ) -> anyhow::Result<()> {
     // Validate runtime and cache key before doing any work.
+    let empty_diag = AttemptDiagnostics::default();
     let runtime_rec = match runtime::fetch_runtime(pool, &job.runtime_fingerprint).await? {
         Some(r) => r,
         None => {
             let failure = CompileFailure::new("runtime_disabled", "runtime no longer active");
-            complete_failure(pool, &cfg, &job, &failure).await?;
+            complete_failure(pool, &cfg, &job, &failure, &empty_diag).await?;
             return Ok(());
         }
     };
@@ -940,6 +1288,7 @@ async fn process_job(
                 &cfg,
                 &job,
                 &CompileFailure::new("invalid_manifest", e.to_string()),
+                &empty_diag,
             )
             .await?;
             return Ok(());
@@ -955,6 +1304,7 @@ async fn process_job(
                 "cache_key_mismatch",
                 "stored cache key does not match manifest",
             ),
+            &empty_diag,
         )
         .await?;
         return Ok(());
@@ -962,20 +1312,21 @@ async fn process_job(
     job.manifest = normalized;
 
     // If an artifact already exists (race), finish immediately.
-    let existing: Option<(String, i64, serde_json::Value)> = sqlx::query_as(
-        "SELECT bundle_sha256, bundle_size, files FROM artifacts WHERE cache_key=$1 AND state='committed'",
+    let existing: Option<(String, i64, serde_json::Value, Option<String>)> = sqlx::query_as(
+        "SELECT bundle_sha256, bundle_size, files, signature FROM artifacts WHERE cache_key=$1 AND state='committed'",
     )
     .bind(&key)
     .fetch_optional(pool)
     .await?;
-    if let Some((bundle_sha256, bundle_size, files)) = existing {
+    if let Some((bundle_sha256, bundle_size, files, signature)) = existing {
         let artifact = CompiledArtifact {
             cache_key: key,
             bundle_sha256,
             bundle_size: bundle_size as u64,
             files,
+            signature,
         };
-        let _ = complete_success(pool, &cfg, &cas, &job, &artifact).await?;
+        let _ = complete_success(pool, &cfg, &cas, &job, &artifact, &empty_diag).await?;
         return Ok(());
     }
 
@@ -999,7 +1350,7 @@ async fn process_job(
     ));
 
     let logical_root = cfg.runtime_logical_root.to_string_lossy().to_string();
-    let result = run_compile(
+    let (result, diag) = run_compile(
         &cfg,
         &cas,
         &runtime_rec,
@@ -1021,18 +1372,27 @@ async fn process_job(
                 let vdex = vdex_path.clone();
                 let oat = oat_path.clone();
                 let cfg2 = cfg.clone();
+                let signer2 = signer.clone();
                 tokio::task::spawn_blocking(move || {
-                    build_artifact_bundle(&job2, &rt2, &key2, &vdex, &oat, &cfg2)
+                    build_artifact_bundle(
+                        &job2,
+                        &rt2,
+                        &key2,
+                        &vdex,
+                        &oat,
+                        &cfg2,
+                        signer2.as_deref(),
+                    )
                 })
                 .await
                 .map_err(|e| anyhow!("bundle task: {e}"))
                 .and_then(|r| r)
             };
-            let (bundle, files) = match bundle_res {
+            let (bundle, files, signature) = match bundle_res {
                 Ok(v) => v,
                 Err(e) => {
                     let failure = CompileFailure::new("bundle_failed", e.to_string());
-                    complete_failure(pool, &cfg, &job, &failure).await?;
+                    complete_failure(pool, &cfg, &job, &failure, &diag).await?;
                     let _ = tokio::fs::remove_dir_all(&workdir).await;
                     let _ = tokio::fs::remove_dir_all(
                         cfg.work_dir.join(format!("job-{}-root", job.id)),
@@ -1046,7 +1406,7 @@ async fn process_job(
                     "artifact_too_large",
                     "generated artifact exceeds configured limit",
                 );
-                complete_failure(pool, &cfg, &job, &failure).await?;
+                complete_failure(pool, &cfg, &job, &failure, &diag).await?;
                 metrics.inc("jobs.failed");
                 let _ = tokio::fs::remove_dir_all(&workdir).await;
                 return Ok(());
@@ -1061,8 +1421,9 @@ async fn process_job(
                 bundle_sha256: bundle_sha,
                 bundle_size: bundle.len() as u64,
                 files,
+                signature,
             };
-            let completed = complete_success(pool, &cfg, &cas, &job, &artifact).await?;
+            let completed = complete_success(pool, &cfg, &cas, &job, &artifact, &diag).await?;
             if completed {
                 let _ = sqlx::query("SELECT pg_notify($1, $2)")
                     .bind(&cfg.db_listen_channel)
@@ -1071,7 +1432,15 @@ async fn process_job(
                     .await;
                 metrics.observe_compile_ms(compile_started.elapsed().as_secs_f64() * 1000.0);
                 metrics.inc("jobs.completed");
-                tracing::info!(job_id = %job.id, cache_key = %key, "compile job succeeded");
+                tracing::info!(
+                    job_id = %job.id,
+                    cache_key = %key,
+                    wall_ms = diag.wall_ms,
+                    max_rss_kb = diag.max_rss_kb,
+                    cpu_user_ms = diag.cpu_user_ms,
+                    cpu_sys_ms = diag.cpu_sys_ms,
+                    "compile job succeeded"
+                );
             } else {
                 tracing::warn!(job_id = %job.id, "compile job lost lease before completion");
             }
@@ -1081,7 +1450,13 @@ async fn process_job(
             Ok(())
         }
         Err(failure) => {
-            tracing::warn!(job_id = %job.id, code = failure.code, error = %failure.message, "compile job failed");
+            tracing::warn!(
+                job_id = %job.id,
+                code = failure.code,
+                error = %failure.message,
+                wall_ms = diag.wall_ms,
+                "compile job failed"
+            );
             if failure.code == "timeout" {
                 metrics.inc("workers.sandbox_timeouts");
             }
@@ -1094,7 +1469,7 @@ async fn process_job(
             } else {
                 metrics.inc("jobs.failed");
             }
-            complete_failure(pool, &cfg, &job, &failure).await?;
+            complete_failure(pool, &cfg, &job, &failure, &diag).await?;
             let _ = sqlx::query("SELECT pg_notify($1, $2)")
                 .bind(&cfg.db_listen_channel)
                 .bind(&job.id.to_string())
@@ -1114,6 +1489,7 @@ async fn worker_loop(
     cfg: Arc<Config>,
     cas: Arc<Cas>,
     metrics: Arc<Metrics>,
+    signer: Option<Arc<ArtifactSigner>>,
     mut shutdown: watch::Receiver<bool>,
     notify: Arc<Notify>,
 ) {
@@ -1125,8 +1501,15 @@ async fn worker_loop(
         match claim_job(&pool, &cfg).await {
             Ok(Some(job)) => {
                 metrics.worker_started();
-                if let Err(e) =
-                    process_job(&pool, cfg.clone(), cas.clone(), metrics.clone(), job).await
+                if let Err(e) = process_job(
+                    &pool,
+                    cfg.clone(),
+                    cas.clone(),
+                    metrics.clone(),
+                    signer.clone(),
+                    job,
+                )
+                .await
                 {
                     tracing::error!(error = %e, "job processing error");
                 }
@@ -1246,7 +1629,13 @@ pub struct Workers {
 }
 
 /// Starts worker loops (when `OATMEAL_ROLES` includes worker) and the lease reaper.
-pub fn spawn(pool: PgPool, cfg: Arc<Config>, cas: Arc<Cas>, metrics: Arc<Metrics>) -> Workers {
+pub fn spawn(
+    pool: PgPool,
+    cfg: Arc<Config>,
+    cas: Arc<Cas>,
+    metrics: Arc<Metrics>,
+    signer: Option<Arc<ArtifactSigner>>,
+) -> Workers {
     let (tx, rx) = watch::channel(false);
     let mut handles = Vec::new();
     if cfg.roles.worker {
@@ -1277,10 +1666,11 @@ pub fn spawn(pool: PgPool, cfg: Arc<Config>, cas: Arc<Cas>, metrics: Arc<Metrics
             let cfg = cfg.clone();
             let cas = cas.clone();
             let metrics = metrics.clone();
+            let signer = signer.clone();
             let rx = rx.clone();
             let notify = notify.clone();
             handles.push(tokio::spawn(worker_loop(
-                i, pool, cfg, cas, metrics, rx, notify,
+                i, pool, cfg, cas, metrics, signer, rx, notify,
             )));
         }
         let pool = pool.clone();

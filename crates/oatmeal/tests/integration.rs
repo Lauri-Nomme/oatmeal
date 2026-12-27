@@ -590,6 +590,30 @@ async fn full_compile_and_download_flow() {
     );
     assert_eq!(final_job["key"], key);
 
+    // Attempt diagnostics: logs and resource usage retained in PostgreSQL and exposed via API.
+    let attempts_resp: Value = client
+        .get(format!("{base}/v1/jobs/{job_id}/attempts"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let attempts = attempts_resp["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "attempts={attempts_resp}");
+    let att = &attempts[0];
+    assert_eq!(att["attempt"], 1);
+    assert_eq!(att["state"], "succeeded");
+    assert_eq!(att["exit_code"], 0);
+    assert!(att["wall_ms"].as_i64().unwrap() > 0);
+    assert!(att["max_rss_kb"].as_i64().unwrap() > 0);
+    assert!(att["cpu_user_ms"].as_i64().unwrap() >= 0);
+    assert!(att["stdout_bytes"].as_i64().unwrap() + att["stderr_bytes"].as_i64().unwrap() > 0);
+    assert!(
+        !att["stdout"].as_str().unwrap().is_empty() || !att["stderr"].as_str().unwrap().is_empty()
+    );
+
     // artifact download
     let art = client
         .get(format!("{base}/v1/artifacts/{key}"))
@@ -1110,5 +1134,193 @@ async fn api_only_queue_limit_and_cancel() {
     assert_eq!(resp3.status(), 202);
     let sub3: Value = resp3.json().await.unwrap();
     assert_ne!(sub3["job"], job1);
+    cleanup_database(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_artifacts_verify_and_tamper_fails() {
+    if !runtime_available() {
+        eprintln!("skipping: integration fixtures not available");
+        return;
+    }
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let seed_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+    let key_dir = tempfile::Builder::new()
+        .prefix("oatmeal-key-")
+        .tempdir()
+        .unwrap();
+    let key_path = key_dir.path().join("signing.key");
+    std::fs::write(&key_path, format!("{seed_hex}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let server = start_server_with(&[
+        ("OATMEAL_ARTIFACT_SIGNING_ENABLED", "true"),
+        (
+            "OATMEAL_ARTIFACT_SIGNING_KEY_FILE",
+            key_path.to_str().unwrap(),
+        ),
+        ("OATMEAL_ARTIFACT_SIGNING_KEY_ID", "it-key-1"),
+    ])
+    .await;
+    let client = reqwest::Client::new();
+    let base = server.base.clone();
+    let caps: Value = client
+        .get(format!("{base}/v1/capabilities"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(caps["signing"]["enabled"], true);
+    assert_eq!(caps["signing"]["algorithm"], "ed25519");
+    assert_eq!(caps["signing"]["key_id"], "it-key-1");
+    let public_hex = caps["signing"]["public_key"].as_str().unwrap().to_string();
+    let rt = &caps["runtimes"][0];
+    let fingerprint = rt["fingerprint"].as_str().unwrap().to_string();
+    let image = rt["image"].as_str().unwrap().to_string();
+
+    let apk_bytes = std::fs::read(apk_fixture()).unwrap();
+    let apk_sha = oatmeal_core::cache_key::sha256_hex(&apk_bytes);
+    assert_eq!(
+        put_blob(&client, &base, TEST_TOKEN, &apk_bytes)
+            .await
+            .status(),
+        201
+    );
+    let crc_map = apk_dex_crcs(&apk_fixture());
+    let entries: Vec<(&str, u32)> = crc_map.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let method_counts = apk_dex_method_counts(&apk_fixture(), &crc_map);
+    let counts: Vec<u32> = entries
+        .iter()
+        .map(|(n, _)| *method_counts.get(*n).unwrap_or(&1))
+        .collect();
+    let profile = build_profile_with_method_counts(&entries, &counts, 0);
+    let prof_sha = oatmeal_core::cache_key::sha256_hex(&profile);
+    assert_eq!(
+        put_blob(&client, &base, TEST_TOKEN, &profile)
+            .await
+            .status(),
+        201
+    );
+    let manifest = json!({
+        "schema": "atl-aot/1",
+        "runtime": {"image": image, "fingerprint": fingerprint},
+        "app": {
+            "appid": "org.example.signed",
+            "dex_path": "/media/developer/apps/usr/palm/applications/org.example.signed/app.apk",
+            "apk_sha256": format!("sha256:{apk_sha}"),
+            "dex_crc32": crc_map.iter().map(|(k,v)| json!({"entry": k, "crc32": v})).collect::<Vec<_>>(),
+        },
+        "profile": {"sha256": format!("sha256:{prof_sha}"), "format": "art-profile-010", "kind": "baseline"},
+        "compiler": {"filter": "speed-profile"},
+    });
+    let resp = client
+        .post(format!("{base}/v1/compile"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&manifest)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    let sub: Value = resp.json().await.unwrap();
+    let job_id = sub["job"].as_str().unwrap().to_string();
+    let mut final_job = Value::Null;
+    for _ in 0..240 {
+        let j: Value = client
+            .get(format!("{base}/v1/jobs/{job_id}"))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if matches!(
+            j["status"].as_str(),
+            Some("succeeded") | Some("failed") | Some("canceled")
+        ) {
+            final_job = j;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        final_job["status"],
+        "succeeded",
+        "job={final_job}\n{}",
+        server.log()
+    );
+    let key = final_job["key"].as_str().unwrap().to_string();
+    let bundle = client
+        .get(format!("{base}/v1/artifacts/{key}"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let tar_bytes = zstd::stream::decode_all(&bundle[..]).unwrap();
+    let mut archive = tar::Archive::new(&tar_bytes[..]);
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().to_string_lossy().to_string();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+        files.insert(path, data);
+    }
+    let manifest_bytes = files.get("manifest.json").expect("manifest.json");
+    let sig_bytes = files.get("manifest.sig").expect("manifest.sig");
+    let envelope: Value = serde_json::from_slice(sig_bytes).unwrap();
+    assert_eq!(envelope["schema"], "atl-aot-signature/1");
+    assert_eq!(envelope["algorithm"], "ed25519");
+    assert_eq!(envelope["key_id"], "it-key-1");
+    assert_eq!(envelope["public_key"], public_hex);
+    let pk_bytes: [u8; 32] = hex::decode(&public_hex).unwrap().try_into().unwrap();
+    let verifying = VerifyingKey::from_bytes(&pk_bytes).unwrap();
+    let sig_array: [u8; 64] = hex::decode(envelope["signature"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let signature = Signature::from_bytes(&sig_array);
+    verifying.verify_strict(manifest_bytes, &signature).unwrap();
+    let mut tampered = manifest_bytes.clone();
+    tampered[0] ^= 0x01;
+    assert!(verifying.verify_strict(&tampered, &signature).is_err());
+    // Cache hit response carries the stored signature too.
+    let cached: Value = client
+        .post(format!("{base}/v1/compile"))
+        .bearer_auth(TEST_TOKEN)
+        .json(&manifest)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cached["status"], "cached");
+    assert_eq!(cached["signature"]["key_id"], "it-key-1");
+    // DB stores the signature envelope in artifacts.signature.
+    let db_url = server
+        .admin_url
+        .replace("/postgres", &format!("/{}", server.db_name));
+    let pool = PgPool::connect(&db_url).await.unwrap();
+    let (sig_db,): (Option<String>,) =
+        sqlx::query_as("SELECT signature FROM artifacts WHERE cache_key=$1")
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(sig_db
+        .as_deref()
+        .unwrap_or_default()
+        .contains("atl-aot-signature/1"));
+    pool.close().await;
     cleanup_database(&server).await;
 }

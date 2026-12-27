@@ -155,3 +155,7 @@ PostgreSQL database per test (created via `OATMEAL_TEST_ADMIN_URL`) and covers:
 Fixtures are supplied by `OATMEAL_TEST_RUNTIME_ROOT` (extracted armel ATL runtime),
 `OATMEAL_TEST_QEMU_ARM`, and `OATMEAL_TEST_APK`; when unset, integration tests skip rather than
 fail on machines without the runtime. `OATMEAL_TEST_ADMIN_URL` creates/drops per-test databases.
+
+Additional implemented checks: attempt diagnostics (`GET /v1/jobs/{id}/attempts`, `job_attempts`
+stdout/stderr/resource fields) and Ed25519 artifact signing (detached `manifest.sig`, pinned public
+key verification, tamper rejection, cache-hit signature propagation, DB persistence).
