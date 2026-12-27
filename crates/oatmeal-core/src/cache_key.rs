@@ -93,7 +93,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub fn normalize_digest(value: &str) -> Option<String> {
-    let v = value.strip_prefix("sha256:").unwrap_or(value).to_ascii_lowercase();
+    let v = value
+        .strip_prefix("sha256:")
+        .unwrap_or(value)
+        .to_ascii_lowercase();
     if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(v)
     } else {
@@ -108,7 +111,9 @@ pub fn normalize_fingerprint(value: &str) -> Option<String> {
 pub fn is_valid_appid(appid: &str) -> bool {
     !appid.is_empty()
         && appid.len() <= 200
-        && appid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        && appid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
         && appid != "."
         && appid != ".."
 }
@@ -129,7 +134,11 @@ pub fn is_valid_dex_entry(entry: &str) -> bool {
 }
 
 pub fn logical_dex_path(app_logical_root: &str, appid: &str) -> String {
-    format!("{}/{}/app.apk", app_logical_root.trim_end_matches('/'), appid)
+    format!(
+        "{}/{}/app.apk",
+        app_logical_root.trim_end_matches('/'),
+        appid
+    )
 }
 
 /// Validates a compile manifest against the server-side runtime and app path rules.
@@ -148,9 +157,11 @@ pub fn validate_manifest(
             reason: "does not match runtime fingerprint record".into(),
         });
     }
-    let fp = normalize_fingerprint(&manifest.runtime.fingerprint).ok_or_else(|| ManifestError::Field {
-        field: "runtime.fingerprint".into(),
-        reason: "expected 64 hex chars".into(),
+    let fp = normalize_fingerprint(&manifest.runtime.fingerprint).ok_or_else(|| {
+        ManifestError::Field {
+            field: "runtime.fingerprint".into(),
+            reason: "expected 64 hex chars".into(),
+        }
     })?;
     if fp != runtime.fingerprint {
         return Err(ManifestError::Field {
@@ -170,10 +181,11 @@ pub fn validate_manifest(
             reason: format!("must be {expected_dex_path}"),
         });
     }
-    let apk_sha = normalize_digest(&manifest.app.apk_sha256).ok_or_else(|| ManifestError::Field {
-        field: "app.apk_sha256".into(),
-        reason: "expected sha256 hex".into(),
-    })?;
+    let apk_sha =
+        normalize_digest(&manifest.app.apk_sha256).ok_or_else(|| ManifestError::Field {
+            field: "app.apk_sha256".into(),
+            reason: "expected sha256 hex".into(),
+        })?;
     if manifest.app.dex_crc32.is_empty() {
         return Err(ManifestError::Field {
             field: "app.dex_crc32".into(),
@@ -199,10 +211,11 @@ pub fn validate_manifest(
         .into_iter()
         .map(|(entry, crc32)| DexCrc { entry, crc32 })
         .collect();
-    let prof_sha = normalize_digest(&manifest.profile.sha256).ok_or_else(|| ManifestError::Field {
-        field: "profile.sha256".into(),
-        reason: "expected sha256 hex".into(),
-    })?;
+    let prof_sha =
+        normalize_digest(&manifest.profile.sha256).ok_or_else(|| ManifestError::Field {
+            field: "profile.sha256".into(),
+            reason: "expected sha256 hex".into(),
+        })?;
     if manifest.profile.format != "art-profile-010" {
         return Err(ManifestError::Field {
             field: "profile.format".into(),
@@ -215,23 +228,39 @@ pub fn validate_manifest(
             reason: "expected baseline|profile".into(),
         });
     }
-    if !runtime.filters.iter().any(|f| f == &manifest.compiler.filter) {
+    if !runtime
+        .filters
+        .iter()
+        .any(|f| f == &manifest.compiler.filter)
+    {
         return Err(ManifestError::Field {
             field: "compiler.filter".into(),
-            reason: format!("filter {:?} not allowed by runtime", manifest.compiler.filter),
+            reason: format!(
+                "filter {:?} not allowed by runtime",
+                manifest.compiler.filter
+            ),
         });
     }
     Ok(CompileManifest {
         schema: "atl-aot/1".into(),
-        runtime: RuntimeRef { image: runtime.image.clone(), fingerprint: runtime.fingerprint.clone() },
+        runtime: RuntimeRef {
+            image: runtime.image.clone(),
+            fingerprint: runtime.fingerprint.clone(),
+        },
         app: AppRef {
             appid: manifest.app.appid.clone(),
             dex_path: expected_dex_path.to_string(),
             apk_sha256: apk_sha,
             dex_crc32,
         },
-        profile: ProfileRef { sha256: prof_sha, format: "art-profile-010".into(), kind: manifest.profile.kind.clone() },
-        compiler: CompilerRef { filter: manifest.compiler.filter.clone() },
+        profile: ProfileRef {
+            sha256: prof_sha,
+            format: "art-profile-010".into(),
+            kind: manifest.profile.kind.clone(),
+        },
+        compiler: CompilerRef {
+            filter: manifest.compiler.filter.clone(),
+        },
     })
 }
 
@@ -300,17 +329,29 @@ pub fn compute_cache_key(manifest: &CompileManifest, runtime: &RuntimeRecord) ->
     let mut jars: Vec<CanonicalJar> = runtime
         .runtime_jars
         .iter()
-        .map(|j| CanonicalJar { name: &j.name, sha256: &j.sha256, size: j.size })
+        .map(|j| CanonicalJar {
+            name: &j.name,
+            sha256: &j.sha256,
+            size: j.size,
+        })
         .collect();
     jars.sort_by(|a, b| a.name.cmp(b.name));
     let mut crcs = manifest.app.dex_crc32.clone();
     crcs.sort_by(|a, b| a.entry.cmp(&b.entry));
     let dex_crcs = crcs
         .iter()
-        .map(|d| CanonicalDex { entry: &d.entry, crc32: d.crc32 })
+        .map(|d| CanonicalDex {
+            entry: &d.entry,
+            crc32: d.crc32,
+        })
         .collect();
-    let isa = [("instruction_set", runtime.instruction_set.as_str()),
-               ("instruction_features", runtime.instruction_features.as_str())];
+    let isa = [
+        ("instruction_set", runtime.instruction_set.as_str()),
+        (
+            "instruction_features",
+            runtime.instruction_features.as_str(),
+        ),
+    ];
     let input = CanonicalKeyInput {
         schema: "atl-aot/1",
         runtime: CanonicalRuntime {
@@ -363,7 +404,11 @@ pub fn compute_runtime_fingerprint(runtime: &RuntimeRecord) -> String {
     let mut jars: Vec<CanonicalJar> = runtime
         .runtime_jars
         .iter()
-        .map(|j| CanonicalJar { name: &j.name, sha256: &j.sha256, size: j.size })
+        .map(|j| CanonicalJar {
+            name: &j.name,
+            sha256: &j.sha256,
+            size: j.size,
+        })
         .collect();
     jars.sort_by(|a, b| a.name.cmp(b.name));
     let r = R {
@@ -382,5 +427,9 @@ pub fn compute_runtime_fingerprint(runtime: &RuntimeRecord) -> String {
 
 /// Returns the ART cache file name for a dex location and extension, matching the ATL manager.
 pub fn art_cache_name(dex_path: &str, ext: &str) -> String {
-    format!("{}@classes.{}", dex_path.trim_start_matches('/').replace('/', "@"), ext)
+    format!(
+        "{}@classes.{}",
+        dex_path.trim_start_matches('/').replace('/', "@"),
+        ext
+    )
 }

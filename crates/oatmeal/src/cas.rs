@@ -17,15 +17,23 @@ pub struct Cas {
 impl Cas {
     pub async fn new(cfg: &Config) -> anyhow::Result<Self> {
         if cfg.cas_backend != CasBackend::Filesystem {
-            return Err(anyhow!("OATMEAL_CAS_BACKEND=s3 is not implemented in this build"));
+            return Err(anyhow!(
+                "OATMEAL_CAS_BACKEND=s3 is not implemented in this build"
+            ));
         }
         if cfg.cas_root.as_os_str().is_empty() || cfg.cas_staging_root.as_os_str().is_empty() {
-            return Err(anyhow!("OATMEAL_CAS_ROOT and OATMEAL_CAS_STAGING_ROOT are required"));
+            return Err(anyhow!(
+                "OATMEAL_CAS_ROOT and OATMEAL_CAS_STAGING_ROOT are required"
+            ));
         }
-        fs::create_dir_all(&cfg.cas_root).await.with_context(|| format!("create CAS root {}", cfg.cas_root.display()))?;
+        fs::create_dir_all(&cfg.cas_root)
+            .await
+            .with_context(|| format!("create CAS root {}", cfg.cas_root.display()))?;
         fs::create_dir_all(&cfg.cas_staging_root)
             .await
-            .with_context(|| format!("create CAS staging root {}", cfg.cas_staging_root.display()))?;
+            .with_context(|| {
+                format!("create CAS staging root {}", cfg.cas_staging_root.display())
+            })?;
         Ok(Self {
             root: cfg.cas_root.clone(),
             staging: cfg.cas_staging_root.clone(),
@@ -39,7 +47,12 @@ impl Cas {
     }
 
     pub fn artifact_key(cache_key: &str) -> String {
-        format!("artifacts/{}/{}/{}.tar.zst", &cache_key[0..2], &cache_key[2..4], cache_key)
+        format!(
+            "artifacts/{}/{}/{}.tar.zst",
+            &cache_key[0..2],
+            &cache_key[2..4],
+            cache_key
+        )
     }
 
     pub fn blob_path(&self, sha256: &str) -> PathBuf {
@@ -95,7 +108,9 @@ impl Cas {
     pub async fn publish_file(&self, staging_name: &str, final_path: &Path) -> anyhow::Result<()> {
         let src = self.staging_path(staging_name).await;
         if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent).await.with_context(|| format!("create CAS dir {}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("create CAS dir {}", parent.display()))?;
         }
         if fs::try_exists(final_path).await.unwrap_or(false) {
             let _ = fs::remove_file(&src).await;
@@ -115,7 +130,11 @@ impl Cas {
         self.publish_file(staging_name, &final_path).await
     }
 
-    pub async fn publish_artifact(&self, staging_name: &str, cache_key: &str) -> anyhow::Result<()> {
+    pub async fn publish_artifact(
+        &self,
+        staging_name: &str,
+        cache_key: &str,
+    ) -> anyhow::Result<()> {
         let final_path = self.artifact_path(cache_key);
         self.publish_file(staging_name, &final_path).await
     }
@@ -138,23 +157,18 @@ impl Cas {
         }
     }
 
-    pub async fn blob_metadata_size(&self, sha256: &str) -> Option<u64> {
-        let p = self.blob_path(sha256);
-        fs::metadata(p).await.ok().map(|m| m.len())
-    }
-
-    pub async fn artifact_size(&self, key: &str) -> Option<u64> {
-        let p = self.artifact_path(key);
-        fs::metadata(p).await.ok().map(|m| m.len())
-    }
-
     pub async fn read_blob(&self, sha256: &str) -> anyhow::Result<Vec<u8>> {
         let p = self.blob_path(sha256);
-        fs::read(&p).await.with_context(|| format!("read blob {}", p.display()))
+        fs::read(&p)
+            .await
+            .with_context(|| format!("read blob {}", p.display()))
     }
 
     pub async fn probe(&self) -> Result<(), String> {
-        let (name, mut file) = self.new_staging_file("probe").await.map_err(|e| e.to_string())?;
+        let (name, mut file) = self
+            .new_staging_file("probe")
+            .await
+            .map_err(|e| e.to_string())?;
         file.write_all(b"probe").await.map_err(|e| e.to_string())?;
         file.flush().await.map_err(|e| e.to_string())?;
         drop(file);

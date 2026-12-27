@@ -135,3 +135,23 @@ env.
 3. Config keys documented in `configuration.md` and validated; no hardcoded settings introduced.
 4. Coherent commit(s) with no secrets/artifacts; observed metrics/SQL migration docs updated if
    schema changed.
+
+
+## Current implementation test coverage
+
+`crates/oatmeal/tests/integration.rs` starts the real `oatmeal` binary against a throwaway
+PostgreSQL database per test (created via `OATMEAL_TEST_ADMIN_URL`) and covers:
+
+- health live/ready, bearer auth failure, capabilities, manifest validation and error statuses;
+- streaming blob upload (checksum mismatch, dedupe `204`, HEAD, size limits via config);
+- profile CRC validation and full compile with lease claim/heartbeat/backoff, artifact bundle
+  inspection (tar+zstd `manifest.json`, `.vdex` and `.dex` names), cache hit, Idempotency-Key;
+- job ownership/admin access, artifact `ETag`/`If-None-Match`/`Range`, audit rows;
+- API-only role, queue backpressure (`429` + `Retry-After`) and queued cancellation;
+- both `OATMEAL_SANDBOX_MODE=bwrap` and `OATMEAL_SANDBOX_MODE=unshare` isolated compilation;
+- GC/retention of expired unreferenced blobs, audit `gc.blob_delete` and monthly audit partitions;
+- collectd unixsock `PUTVAL` and network UDP protocol emission through fake receivers.
+
+Fixtures are supplied by `OATMEAL_TEST_RUNTIME_ROOT` (extracted armel ATL runtime),
+`OATMEAL_TEST_QEMU_ARM`, and `OATMEAL_TEST_APK`; when unset, integration tests skip rather than
+fail on machines without the runtime. `OATMEAL_TEST_ADMIN_URL` creates/drops per-test databases.

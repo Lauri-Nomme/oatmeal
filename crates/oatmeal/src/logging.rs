@@ -14,11 +14,19 @@ pub fn init_logging_single(cfg: &Config) -> anyhow::Result<LogGuard> {
     let filter = EnvFilter::try_new(&cfg.log_level).context("invalid OATMEAL_LOG_LEVEL")?;
     match cfg.log_sink {
         LogSink::Stdout => {
-            let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_target(false);
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_target(false);
             if cfg.log_format == LogFormat::Json {
-                tracing_subscriber::registry().with(filter).with(layer.json()).try_init()?;
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(layer.json().flatten_event(true))
+                    .try_init()?;
             } else {
-                tracing_subscriber::registry().with(filter).with(layer).try_init()?;
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(layer)
+                    .try_init()?;
             }
             Ok(LogGuard { _file_guard: None })
         }
@@ -28,14 +36,23 @@ pub fn init_logging_single(cfg: &Config) -> anyhow::Result<LogGuard> {
                 .with_ansi(false)
                 .with_target(false);
             if cfg.log_format == LogFormat::Json {
-                tracing_subscriber::registry().with(filter).with(layer.json()).try_init()?;
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(layer.json().flatten_event(true))
+                    .try_init()?;
             } else {
-                tracing_subscriber::registry().with(filter).with(layer).try_init()?;
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(layer)
+                    .try_init()?;
             }
             Ok(LogGuard { _file_guard: None })
         }
         LogSink::File => {
-            let path = cfg.log_file.as_ref().context("OATMEAL_LOG_FILE missing for file sink")?;
+            let path = cfg
+                .log_file
+                .as_ref()
+                .context("OATMEAL_LOG_FILE missing for file sink")?;
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -47,11 +64,19 @@ pub fn init_logging_single(cfg: &Config) -> anyhow::Result<LogGuard> {
                 .with_ansi(false)
                 .with_target(false);
             if cfg.log_format == LogFormat::Json {
-                tracing_subscriber::registry().with(filter).with(layer.json()).try_init()?;
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(layer.json().flatten_event(true))
+                    .try_init()?;
             } else {
-                tracing_subscriber::registry().with(filter).with(layer).try_init()?;
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(layer)
+                    .try_init()?;
             }
-            Ok(LogGuard { _file_guard: Some(guard) })
+            Ok(LogGuard {
+                _file_guard: Some(guard),
+            })
         }
     }
 }

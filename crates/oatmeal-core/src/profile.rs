@@ -53,7 +53,11 @@ fn entry_names(name: &str) -> Option<(String, String)> {
     if let Some(rest) = name.strip_prefix("app.apk!") {
         if rest.starts_with("classes") && rest.ends_with(".dex") {
             let mid = &rest["classes".len()..rest.len() - 4];
-            if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) && !mid.starts_with('0') && mid != "1" {
+            if !mid.is_empty()
+                && mid.bytes().all(|b| b.is_ascii_digit())
+                && !mid.starts_with('0')
+                && mid != "1"
+            {
                 return Some((rest.to_string(), name.to_string()));
             }
         }
@@ -85,7 +89,9 @@ pub fn normalize_profile(
     }
     let mut decoder = ZlibDecoder::new(&data[17..]).take(size as u64 + 1);
     let mut body = Vec::with_capacity(size.min(1 << 20));
-    decoder.read_to_end(&mut body).map_err(|_| ProfileError::BadBody)?;
+    decoder
+        .read_to_end(&mut body)
+        .map_err(|_| ProfileError::BadBody)?;
     if body.len() != size {
         return Err(ProfileError::BadBody);
     }
@@ -135,19 +141,37 @@ pub fn normalize_profile(
     Ok(result)
 }
 
-/// Builds a minimal valid ART v010 profile for tests/tools.
+/// Builds a minimal ART v010 profile for tests/tools with one method id per dex entry. Each
+/// entry's `method_count` must be non-zero for ART's loader to accept the bitmap section.
 pub fn build_profile(entries: &[(&str, u32)], pad_byte: u8) -> Vec<u8> {
+    let counts: Vec<u32> = entries.iter().map(|_| 1).collect();
+    build_profile_with_method_counts(entries, &counts, pad_byte)
+}
+
+/// Builds an ART v010 profile with per-dex `method_count` values (no hot methods or classes,
+/// just zero method bitmaps of the required size).
+pub fn build_profile_with_method_counts(
+    entries: &[(&str, u32)],
+    method_counts: &[u32],
+    pad_byte: u8,
+) -> Vec<u8> {
     let mut body = Vec::new();
-    for (name, crc) in entries {
+    for (idx, (name, crc)) in entries.iter().enumerate() {
+        let method_count = method_counts.get(idx).copied().unwrap_or(1).max(1);
         body.extend_from_slice(&(name.len() as u16).to_le_bytes());
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
         body.extend_from_slice(&crc.to_le_bytes());
-        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&method_count.to_le_bytes());
         body.extend_from_slice(name.as_bytes());
     }
     if pad_byte != 0 {
         body.push(pad_byte);
+    }
+    for idx in 0..entries.len() {
+        let method_count = method_counts.get(idx).copied().unwrap_or(1).max(1);
+        let bitmap_bytes = ((method_count * 2 + 7) / 8) as usize;
+        body.extend(std::iter::repeat(0u8).take(bitmap_bytes));
     }
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&body).unwrap();

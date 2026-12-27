@@ -16,7 +16,8 @@ pub enum MetricValue {
 
 fn valid_ident_part(s: &str) -> bool {
     !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
 fn valid_ident(s: &str) -> bool {
@@ -39,7 +40,10 @@ pub fn putval_line(
     if !valid_ident_part(hostname) {
         return Err(CollectdError::InvalidIdentifier(hostname.into()));
     }
-    if !valid_ident_part(plugin) || !valid_ident_part(plugin_instance) || !valid_ident_part(type_instance) {
+    if !valid_ident_part(plugin)
+        || !valid_ident_part(plugin_instance)
+        || !valid_ident_part(type_instance)
+    {
         return Err(CollectdError::InvalidIdentifier("plugin/instance".into()));
     }
     let (type_name, value) = match kind {
@@ -55,7 +59,9 @@ pub fn putval_line(
     if !valid_ident(&ident) {
         return Err(CollectdError::InvalidIdentifier(ident));
     }
-    Ok(format!("PUTVAL \"{ident}\" {interval_seconds}:{timestamp}:{value}\n"))
+    Ok(format!(
+        "PUTVAL \"{ident}\" {interval_seconds}:{timestamp}:{value}\n"
+    ))
 }
 
 /// Encodes a collectd network-protocol VALUES packet containing one value for one metric
@@ -82,8 +88,14 @@ pub fn network_packet(
         b.push(0);
         part(typ, &b, out);
     }
-    if !valid_ident_part(hostname) || !valid_ident_part(plugin) || !valid_ident_part(plugin_instance) || !valid_ident_part(type_instance) {
-        return Err(CollectdError::InvalidIdentifier("collectd metric name".into()));
+    if !valid_ident_part(hostname)
+        || !valid_ident_part(plugin)
+        || !valid_ident_part(plugin_instance)
+        || !valid_ident_part(type_instance)
+    {
+        return Err(CollectdError::InvalidIdentifier(
+            "collectd metric name".into(),
+        ));
     }
     let mut out = Vec::new();
     string_part(0x0000, hostname, &mut out);

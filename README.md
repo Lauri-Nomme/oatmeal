@@ -15,4 +15,36 @@ compilation.
 - Testing (integration-first): [`docs/testing.md`](docs/testing.md)
 - Language decision (Rust): [`docs/language-choice.md`](docs/language-choice.md)
 
-Status: design stage (no daemon implemented yet).
+Status: stage-1 daemon implemented (Rust workspace, PostgreSQL migrations/queue, filesystem CAS,
+streaming blob API, compile jobs with leases/heartbeats/reaper/backoff, sandboxed `bwrap`/`unshare`
+workers running `qemu-arm` + `dex2oat-nr`, artifact bundles with range/ETag downloads, audit log
+with monthly partitions, collectd unixsock/network metrics, GC/retention, integration tests).
+
+## Quick start
+
+```sh
+cargo build --release
+cp .env.example /etc/oatmeal/oatmeal.env   # edit paths, DB URL, token file (0600), runtime catalog
+set -a; . /etc/oatmeal/oatmeal.env; set +a
+./target/release/oatmeal migrate
+./target/release/oatmeal serve
+```
+
+All operational settings come from `OATMEAL_*` environment variables (strict validation; unknown
+or missing variables fail startup). `GET /health/live` and `GET /health/ready` are served under the
+configured bind address; the `/v1/...` API is mounted at the root and intended to be exposed under
+`OATMEAL_PUBLIC_BASE_PATH` (e.g. nginx `/aot/`). See [`docs/runtime-spec.md`](docs/runtime-spec.md)
+for the runtime catalog format and [`docs/aot-compile-service.md`](docs/aot-compile-service.md) for
+the API contract.
+
+## Tests
+
+```sh
+cargo test                     # unit tests always run; integration tests skip without fixtures
+```
+
+Integration tests are the primary gate and exercise real PostgreSQL, real `bwrap`/`unshare`
+sandboxes, real `qemu-arm` + `dex2oat-nr`, fake collectd receivers, GC, cancellation and caching.
+Set `OATMEAL_TEST_ADMIN_URL` (default local `postgresql://oatmeal:oatmeal_test@127.0.0.1:5432/postgres`)
+and point `OATMEAL_TEST_RUNTIME_ROOT`, `OATMEAL_TEST_QEMU_ARM`, `OATMEAL_TEST_APK` at an extracted
+armel ATL runtime, `qemu-arm` binary and a test APK to enable them; otherwise those tests skip.

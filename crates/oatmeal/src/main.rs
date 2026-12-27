@@ -1,78 +1,24 @@
+mod api;
+mod apk;
 mod audit;
 mod cas;
 mod db;
 mod error;
+mod gc;
 mod logging;
+mod metrics;
 mod runtime;
 mod state;
+mod worker;
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::Router;
 use oatmeal_core::config::Config;
-use serde_json::json;
+use tokio::sync::watch;
 
-use crate::error::ApiError;
 use crate::state::AppState;
-
-async fn health_live() -> impl IntoResponse {
-    Json(json!({"status": "ok"}))
-}
-
-async fn health_ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut checks = serde_json::Map::new();
-    let mut ok = true;
-
-    match db::check_ready(&state.pool, &state.cfg).await {
-        Ok(()) => {
-            checks.insert("database".into(), json!({"ok": true}));
-        }
-        Err(e) => {
-            ok = false;
-            checks.insert("database".into(), json!({"ok": false, "error": e}));
-        }
-    }
-    match state.cas.probe().await {
-        Ok(()) => {
-            checks.insert("cas".into(), json!({"ok": true}));
-        }
-        Err(e) => {
-            ok = false;
-            checks.insert("cas".into(), json!({"ok": false, "error": e}));
-        }
-    }
-    match sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runtimes WHERE status='active'")
-        .fetch_one(&state.pool)
-        .await
-    {
-        Ok(n) if n > 0 => {
-            checks.insert("runtimes".into(), json!({"ok": true, "active": n}));
-        }
-        Ok(n) => {
-            ok = false;
-            checks.insert("runtimes".into(), json!({"ok": false, "error": format!("no active runtimes ({n})")}));
-        }
-        Err(e) => {
-            ok = false;
-            checks.insert("runtimes".into(), json!({"ok": false, "error": e.to_string()}));
-        }
-    }
-
-    let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
-    let body = Json(json!({"status": if ok { "ready" } else { "not_ready" }, "checks": checks}));
-    (status, body)
-}
-
-async fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health/live", get(health_live))
-        .route("/health/ready", get(health_ready))
-        .with_state(state)
-}
 
 async fn serve(cfg: Config) -> anyhow::Result<()> {
     let _log_guard = logging::init_logging_single(&cfg)?;
@@ -93,28 +39,58 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         ));
     }
     let cas = cas::Cas::new(&cfg).await?;
-    let state = AppState::new(cfg.clone(), pool, cas).await?;
+    let metrics = metrics::Metrics::new(&cfg);
+    let _exporter = metrics::spawn_exporter(Arc::new(cfg.clone()), pool.clone(), metrics.clone());
+    audit::ensure_partitions(&pool, &cfg).await;
+    let state = AppState::new(cfg.clone(), pool.clone(), cas, metrics.clone()).await?;
 
+    let cfg_arc = Arc::new(cfg.clone());
+    let workers = worker::spawn(pool.clone(), cfg_arc, state.cas.clone(), metrics);
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let api_handle = if cfg.roles.api {
         let listener = tokio::net::TcpListener::bind((cfg.bind_addr, cfg.bind_port)).await?;
         tracing::info!(addr = %cfg.bind_addr, port = cfg.bind_port, "http listening");
-        let router = build_router(state.clone()).await;
+        let app: Router = api::router(state.clone());
+        let mut stop_api = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await;
+            let res = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stop_api.changed().await;
+            })
+            .await;
+            if let Err(e) = res {
+                tracing::error!(error = %e, "http server error");
+            }
         }))
     } else {
         None
     };
 
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutdown requested");
+    let _ = shutdown_tx.send(true);
+    let _ = workers.shutdown.send(true);
+
     if let Some(h) = api_handle {
-        let _ = h.await;
-    } else {
-        let _ = tokio::signal::ctrl_c().await;
+        let _ = tokio::time::timeout(Duration::from_secs(cfg.shutdown_grace_seconds), h).await;
     }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.shutdown_grace_seconds);
+    for h in workers.handles {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            h.abort();
+            continue;
+        }
+        if tokio::time::timeout(remaining, h).await.is_err() {
+            break;
+        }
+    }
+    // Drain in-flight requests handled by axum graceful shutdown above.
+    let _ = shutdown_rx.changed().await;
     Ok(())
 }
 
@@ -134,12 +110,8 @@ async fn main() -> anyhow::Result<()> {
     match cmd.as_str() {
         "serve" => serve(cfg).await,
         "migrate" => migrate(cfg).await,
-        other => Err(anyhow::anyhow!("unknown command {other:?}; expected serve|migrate")),
+        other => Err(anyhow::anyhow!(
+            "unknown command {other:?}; expected serve|migrate"
+        )),
     }
-}
-
-// silence unused import warning until API handlers land
-#[allow(dead_code)]
-fn _err_ty() -> ApiError {
-    ApiError::internal("unused")
 }

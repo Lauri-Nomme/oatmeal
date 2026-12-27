@@ -98,6 +98,7 @@ in `.env.example` / deployment units, not in code defaults.
 | `OATMEAL_BLOB_MAX_BYTES` | `268435456` | Max APK/blob upload size (e.g. 256 MiB). |
 | `OATMEAL_PROFILE_MAX_BYTES` | `16777216` | Max profile size (matches manager limit 16 MiB). |
 | `OATMEAL_ARTIFACT_MAX_BYTES` | `536870912` | Max accepted/generated bundle size. |
+| `OATMEAL_ARTIFACT_CACHE_CONTROL` | `private, max-age=31536000, immutable` | `Cache-Control` header for immutable artifact downloads. |
 | `OATMEAL_BLOB_RETENTION_DAYS` | `30` | Unreferenced blob retention/GC threshold. |
 | `OATMEAL_ARTIFACT_RETENTION_DAYS` | `90` | Artifact retention unless pinned/accessed (GC policy). |
 | `OATMEAL_GC_INTERVAL_SECONDS` | `300` | GC loop interval. |

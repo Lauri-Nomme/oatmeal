@@ -28,13 +28,18 @@ struct RuntimeJarSpec {
 }
 
 async fn file_sha_size(path: &Path) -> anyhow::Result<(String, u64)> {
-    let bytes = tokio::fs::read(path).await.with_context(|| format!("read runtime file {}", path.display()))?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("read runtime file {}", path.display()))?;
     Ok((sha256_hex(&bytes), bytes.len() as u64))
 }
 
 async fn load_one(path: &Path, base: &Path) -> anyhow::Result<RuntimeRecord> {
-    let data = tokio::fs::read_to_string(path).await.with_context(|| format!("read runtime spec {}", path.display()))?;
-    let spec: RuntimeSpec = serde_json::from_str(&data).with_context(|| format!("parse runtime spec {}", path.display()))?;
+    let data = tokio::fs::read_to_string(path)
+        .await
+        .with_context(|| format!("read runtime spec {}", path.display()))?;
+    let spec: RuntimeSpec = serde_json::from_str(&data)
+        .with_context(|| format!("parse runtime spec {}", path.display()))?;
     let root = if Path::new(&spec.root).is_absolute() {
         PathBuf::from(&spec.root)
     } else {
@@ -47,7 +52,9 @@ async fn load_one(path: &Path, base: &Path) -> anyhow::Result<RuntimeRecord> {
     let (boot_oat_sha256, boot_oat_size) = file_sha_size(&boot_oat).await?;
     // hash both the dex2oat wrapper script and the ELF binary (if present) so any change invalidates.
     let dex2oat_elf = root.join("bin/.elf/dex2oat");
-    let mut dex_bytes = tokio::fs::read(&dex2oat).await.with_context(|| format!("read {}", dex2oat.display()))?;
+    let mut dex_bytes = tokio::fs::read(&dex2oat)
+        .await
+        .with_context(|| format!("read {}", dex2oat.display()))?;
     if let Ok(elf) = tokio::fs::read(&dex2oat_elf).await {
         dex_bytes.extend_from_slice(&elf);
     }
@@ -56,7 +63,11 @@ async fn load_one(path: &Path, base: &Path) -> anyhow::Result<RuntimeRecord> {
     for j in &spec.runtime_jars {
         let p = root.join(&j.path);
         let (sha, size) = file_sha_size(&p).await?;
-        runtime_jars.push(RuntimeJar { name: j.name.clone(), sha256: sha, size });
+        runtime_jars.push(RuntimeJar {
+            name: j.name.clone(),
+            sha256: sha,
+            size,
+        });
     }
     let prep_stamp = format!("{} {} {}", spec.image, boot_art_size, boot_oat_size);
     let mut rec = RuntimeRecord {
@@ -85,10 +96,14 @@ async fn load_one(path: &Path, base: &Path) -> anyhow::Result<RuntimeRecord> {
 /// Loads all `*.json` runtime specs from the configured runtimes directory.
 pub async fn load_catalog(dir: &Path) -> anyhow::Result<Vec<RuntimeRecord>> {
     let mut out = Vec::new();
-    let mut rd = tokio::fs::read_dir(dir).await.with_context(|| format!("read runtimes dir {}", dir.display()))?;
+    let mut rd = tokio::fs::read_dir(dir)
+        .await
+        .with_context(|| format!("read runtimes dir {}", dir.display()))?;
     while let Some(entry) = rd.next_entry().await? {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("json") && entry.file_type().await?.is_file() {
+        if p.extension().and_then(|e| e.to_str()) == Some("json")
+            && entry.file_type().await?.is_file()
+        {
             out.push(load_one(&p, dir).await?);
         }
     }
@@ -133,7 +148,9 @@ pub async fn sync_catalog(pool: &sqlx::PgPool, runtimes: &[RuntimeRecord]) -> an
     }
     // disable runtime rows no longer present in the catalog
     if runtimes.is_empty() {
-        sqlx::query("UPDATE runtimes SET status='disabled'").execute(&mut *tx).await?;
+        sqlx::query("UPDATE runtimes SET status='disabled'")
+            .execute(&mut *tx)
+            .await?;
     } else {
         let fps: Vec<&str> = runtimes.iter().map(|r| r.fingerprint.as_str()).collect();
         sqlx::query("UPDATE runtimes SET status='disabled' WHERE NOT (fingerprint = ANY($1))")
@@ -145,8 +162,25 @@ pub async fn sync_catalog(pool: &sqlx::PgPool, runtimes: &[RuntimeRecord]) -> an
     Ok(())
 }
 
-pub async fn fetch_runtime(pool: &sqlx::PgPool, fingerprint: &str) -> anyhow::Result<Option<RuntimeRecord>> {
-    let row: Option<(String, String, String, String, String, String, String, String, String, serde_json::Value, Vec<String>, String, String)> = sqlx::query_as(
+pub async fn fetch_runtime(
+    pool: &sqlx::PgPool,
+    fingerprint: &str,
+) -> anyhow::Result<Option<RuntimeRecord>> {
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        serde_json::Value,
+        Vec<String>,
+        String,
+        String,
+    )> = sqlx::query_as(
         "SELECT fingerprint, image, abi, instruction_set, instruction_features, prep_stamp,
                 boot_art_sha256, boot_oat_sha256, dex2oat_sha256, runtime_jars, filters,
                 class_loader_context, source_path

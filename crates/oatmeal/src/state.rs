@@ -8,6 +8,7 @@ use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
 use crate::cas::Cas;
+use crate::metrics::Metrics;
 use crate::runtime;
 
 pub struct AppState {
@@ -16,15 +17,23 @@ pub struct AppState {
     pub cas: Arc<Cas>,
     pub tokens: Arc<BTreeMap<String, Actor>>,
     pub upload_slots: Arc<Semaphore>,
+    pub metrics: Arc<Metrics>,
 }
 
 impl AppState {
-    pub async fn new(cfg: Config, pool: PgPool, cas: Cas) -> anyhow::Result<Arc<Self>> {
+    pub async fn new(
+        cfg: Config,
+        pool: PgPool,
+        cas: Cas,
+        metrics: Arc<Metrics>,
+    ) -> anyhow::Result<Arc<Self>> {
         let tokens = match cfg.auth_mode {
             AuthMode::Bearer => {
                 let data = tokio::fs::read_to_string(&cfg.auth_tokens_file)
                     .await
-                    .with_context(|| format!("read token file {}", cfg.auth_tokens_file.display()))?;
+                    .with_context(|| {
+                        format!("read token file {}", cfg.auth_tokens_file.display())
+                    })?;
                 let meta = tokio::fs::metadata(&cfg.auth_tokens_file).await?;
                 #[cfg(unix)]
                 {
@@ -37,7 +46,9 @@ impl AppState {
                 parse_token_file(&data, &cfg.auth_admin_actors).context("parse auth token file")?
             }
             AuthMode::MtlsProxy => {
-                return Err(anyhow!("OATMEAL_AUTH_MODE=mtls-proxy is not implemented in this build"));
+                return Err(anyhow!(
+                    "OATMEAL_AUTH_MODE=mtls-proxy is not implemented in this build"
+                ));
             }
         };
 
@@ -48,6 +59,7 @@ impl AppState {
         let upload_slots = Arc::new(Semaphore::new(cfg.max_concurrent_uploads));
         Ok(Arc::new(Self {
             upload_slots,
+            metrics,
             tokens: Arc::new(tokens),
             cfg: Arc::new(cfg),
             pool,
