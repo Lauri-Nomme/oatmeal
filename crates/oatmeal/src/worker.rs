@@ -1094,7 +1094,14 @@ async fn complete_success(
                                 bundle_size, bundle_storage_key, files, created_by_job, last_access_at,
                                 state, signature)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),'committed',$10)
-         ON CONFLICT (cache_key) DO NOTHING",
+         ON CONFLICT (cache_key) DO UPDATE SET
+             bundle_sha256=EXCLUDED.bundle_sha256,
+             bundle_size=EXCLUDED.bundle_size,
+             bundle_storage_key=EXCLUDED.bundle_storage_key,
+             files=EXCLUDED.files,
+             signature=EXCLUDED.signature,
+             last_access_at=clock_timestamp()
+         WHERE artifacts.signature IS NULL AND EXCLUDED.signature IS NOT NULL",
     )
     .bind(&artifact.cache_key)
     .bind(&job.runtime_fingerprint)
@@ -1318,16 +1325,21 @@ async fn process_job(
     .bind(&key)
     .fetch_optional(pool)
     .await?;
+    let mut replacing_unsigned = false;
     if let Some((bundle_sha256, bundle_size, files, signature)) = existing {
-        let artifact = CompiledArtifact {
-            cache_key: key,
-            bundle_sha256,
-            bundle_size: bundle_size as u64,
-            files,
-            signature,
-        };
-        let _ = complete_success(pool, &cfg, &cas, &job, &artifact, &empty_diag).await?;
-        return Ok(());
+        if signer.is_some() && signature.is_none() {
+            replacing_unsigned = true;
+        } else {
+            let artifact = CompiledArtifact {
+                cache_key: key,
+                bundle_sha256,
+                bundle_size: bundle_size as u64,
+                files,
+                signature,
+            };
+            let _ = complete_success(pool, &cfg, &cas, &job, &artifact, &empty_diag).await?;
+            return Ok(());
+        }
     }
 
     mark_running(pool, &cfg, job.id).await?;
@@ -1415,6 +1427,9 @@ async fn process_job(
             let (staging_name, mut file) = cas.new_staging_file("artifact").await?;
             file.write_all(&bundle).await?;
             cas.finish_file(file).await?;
+            if replacing_unsigned {
+                cas.ensure_artifact_removed(&key).await?;
+            }
             cas.publish_artifact(&staging_name, &key).await?;
             let artifact = CompiledArtifact {
                 cache_key: key.clone(),

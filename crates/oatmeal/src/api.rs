@@ -856,33 +856,36 @@ pub async fn compile(
     .fetch_optional(&state.pool)
     .await?;
     if let Some((bundle_sha, size, files, signature)) = cached {
-        sqlx::query("UPDATE artifacts SET last_access_at=clock_timestamp() WHERE cache_key=$1")
-            .bind(&key)
-            .execute(&state.pool)
+        if !state.cfg.artifact_signing_enabled || signature.is_some() {
+            sqlx::query("UPDATE artifacts SET last_access_at=clock_timestamp() WHERE cache_key=$1")
+                .bind(&key)
+                .execute(&state.pool)
+                .await?;
+            state.metrics.inc("jobs.cache_hits");
+            audit_pool(
+                &state,
+                &req_id,
+                &actor.name,
+                "compile.cache_hit",
+                "artifact",
+                Some(&key),
+                "ok",
+                &ip,
+                ua.as_deref(),
+                json!({"appid": normalized.app.appid}),
+            )
             .await?;
-        state.metrics.inc("jobs.cache_hits");
-        audit_pool(
-            &state,
-            &req_id,
-            &actor.name,
-            "compile.cache_hit",
-            "artifact",
-            Some(&key),
-            "ok",
-            &ip,
-            ua.as_deref(),
-            json!({"appid": normalized.app.appid}),
-        )
-        .await?;
-        let body = artifact_response_json(
-            &state,
-            &key,
-            &bundle_sha,
-            size,
-            &files,
-            signature.as_deref(),
-        );
-        return Ok((StatusCode::OK, Json(body)).into_response());
+            let body = artifact_response_json(
+                &state,
+                &key,
+                &bundle_sha,
+                size,
+                &files,
+                signature.as_deref(),
+            );
+            return Ok((StatusCode::OK, Json(body)).into_response());
+        }
+        tracing::info!(key = %key, "existing artifact is unsigned while signing is enabled; recompiling");
     }
 
     // Existing active job for this key.
