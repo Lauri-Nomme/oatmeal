@@ -274,7 +274,9 @@ fn build_sandbox_args(
     }
     args.push("--dev".into());
     args.push("/dev".into());
-    args.push("--proc".into());
+    // Unprivileged/nested containers often cannot mount a fresh procfs (their capability
+    // bounding set is empty). dex2oat/qemu do not require /proc; provide an empty directory.
+    args.push("--dir".into());
     args.push("/proc".into());
     if let Some(mb) = cfg.compile_tmpfs_size_mb {
         args.push("--size".into());
@@ -426,7 +428,6 @@ for dev in null zero urandom random; do
     mount --bind "/dev/$dev" "$R/dev/$dev"
   fi
 done
-mount -t proc proc "$R/proc"
 if [ -n "$TMPSZ" ]; then
   mount -t tmpfs -o "size=$TMPSZ" tmpfs "$R/tmp"
 else
