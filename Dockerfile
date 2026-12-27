@@ -7,7 +7,7 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p oatmeal
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:forky-slim AS runtime
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         bubblewrap \
