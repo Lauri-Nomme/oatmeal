@@ -9,6 +9,7 @@ compilation.
 
 - Design: [`docs/aot-compile-service.md`](docs/aot-compile-service.md)
 - Data model / PostgreSQL: [`docs/data-model.md`](docs/data-model.md)
+- Runtime catalog spec: [`docs/runtime-spec.md`](docs/runtime-spec.md)
 - Configuration: [`docs/configuration.md`](docs/configuration.md)
 - Observability (logs/audit/collectd): [`docs/observability.md`](docs/observability.md)
 - Testing (integration-first): [`docs/testing.md`](docs/testing.md)
