@@ -1460,21 +1460,24 @@ pub async fn job_attempts_get(
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/health/live", get(health_live))
-        .route("/health/ready", get(health_ready))
-        .route("/v1/capabilities", get(capabilities))
-        .route(
-            "/v1/blobs/{sha256}",
-            put(blob_put).head(blob_head).get(blob_get),
-        )
-        .route("/v1/compile", axum::routing::post(compile))
-        .route("/v1/jobs/{id}", get(job_get).delete(job_delete))
-        .route("/v1/jobs/{id}/attempts", get(job_attempts_get))
-        .route("/v1/artifacts/{key}", get(artifact_get))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            request_context,
-        ))
-        .with_state(state)
+        .route("/health/ready", get(health_ready));
+    if state.cfg.roles.api {
+        router = router
+            .route("/v1/capabilities", get(capabilities))
+            .route(
+                "/v1/blobs/{sha256}",
+                put(blob_put).head(blob_head).get(blob_get),
+            )
+            .route("/v1/compile", axum::routing::post(compile))
+            .route("/v1/jobs/{id}", get(job_get).delete(job_delete))
+            .route("/v1/jobs/{id}/attempts", get(job_attempts_get))
+            .route("/v1/artifacts/{key}", get(artifact_get))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                request_context,
+            ));
+    }
+    router.with_state(state)
 }

@@ -1,3 +1,5 @@
+use std::io::Read as _;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -296,7 +298,14 @@ fn build_sandbox_args(
     // bounding set is empty). dex2oat/qemu do not require /proc; provide an empty directory.
     args.push("--dir".into());
     args.push("/proc".into());
-    if let Some(mb) = cfg.compile_tmpfs_size_mb {
+    let tmpfs_mb = cfg.compile_tmpfs_size_mb.or({
+        if cfg.worker_memory_limit_mb > 0 {
+            Some(cfg.worker_memory_limit_mb)
+        } else {
+            None
+        }
+    });
+    if let Some(mb) = tmpfs_mb {
         args.push("--size".into());
         args.push((mb.saturating_mul(1024 * 1024)).to_string());
     }
@@ -474,6 +483,13 @@ exec /usr/sbin/chroot "$R" /bin/sh -c 'cd /work && exec "$0" "$@"' "$D2O" "$@"
 "#;
     let tmpfs = cfg
         .compile_tmpfs_size_mb
+        .or({
+            if cfg.worker_memory_limit_mb > 0 {
+                Some(cfg.worker_memory_limit_mb)
+            } else {
+                None
+            }
+        })
         .map(|mb| format!("{}k", mb.saturating_mul(1024)))
         .unwrap_or_default();
     let qemu = if cfg.qemu_arm.exists() {
@@ -611,6 +627,69 @@ fn proc_descendants(root: i32) -> Vec<i32> {
     out
 }
 
+fn proc_tree(root: i32) -> Vec<i32> {
+    let mut children: std::collections::BTreeMap<i32, Vec<i32>> = std::collections::BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for entry in rd.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(close) = stat.rfind(')') else {
+                continue;
+            };
+            let rest = stat[close + 1..].trim_start();
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            let Some(ppid_s) = fields.next() else {
+                continue;
+            };
+            if let Ok(ppid) = ppid_s.parse::<i32>() {
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+    let mut out = vec![root];
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        if let Some(kids) = children.get(&pid) {
+            for &k in kids {
+                out.push(k);
+                stack.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// Samples CPU ticks (user, sys) and resident memory (KB) for the sandbox process tree.
+fn sample_proc_tree(root: i32) -> (u64, u64, u64) {
+    let mut user_ticks = 0u64;
+    let mut sys_ticks = 0u64;
+    let mut rss_pages = 0u64;
+    for pid in proc_tree(root) {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = stat[close + 1..].trim_start().split_whitespace().collect();
+        // After comm/state/ppid, utime=11, stime=12, cutime=13, cstime=14, rss=21.
+        if fields.len() < 22 {
+            continue;
+        }
+        let get = |i: usize| fields[i].parse::<u64>().unwrap_or(0);
+        user_ticks = user_ticks.saturating_add(get(11)).saturating_add(get(13));
+        sys_ticks = sys_ticks.saturating_add(get(12)).saturating_add(get(14));
+        rss_pages = rss_pages.saturating_add(get(21));
+    }
+    let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64) / 1024;
+    (user_ticks, sys_ticks, rss_pages.saturating_mul(page_kb))
+}
+
 fn kill_process_tree(root: i32) {
     if root <= 1 {
         return;
@@ -664,6 +743,90 @@ fn wait_for_child(pid: i32) -> Result<WaitInfo, String> {
         cpu_sys_ms: timeval_ms(ru.ru_stime),
         max_rss_kb: ru.ru_maxrss as i64,
     })
+}
+
+fn read_regular_output(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open output {}: {e}", path.display()))?;
+    let md = file
+        .metadata()
+        .map_err(|e| format!("stat output {}: {e}", path.display()))?;
+    if !md.file_type().is_file() {
+        return Err("sandbox output is not a regular file".into());
+    }
+    if md.nlink() != 1 {
+        return Err("sandbox output has unexpected hard links".into());
+    }
+    if md.len() == 0 {
+        return Err("sandbox output is empty".into());
+    }
+    if md.len() > max_bytes {
+        return Err(format!(
+            "sandbox output is {} bytes, exceeding limit {}",
+            md.len(),
+            max_bytes
+        ));
+    }
+    let mut data = Vec::with_capacity(md.len().min(16 * 1024 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| format!("read output {}: {e}", path.display()))?;
+    if data.len() as u64 != md.len() || data.len() as u64 > max_bytes {
+        return Err("sandbox output changed size while reading".into());
+    }
+    Ok(data)
+}
+
+fn dir_usage_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(md) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if md.file_type().is_dir() {
+                stack.push(entry.path());
+            } else if md.file_type().is_file() {
+                total = total.saturating_add(md.len());
+            }
+        }
+    }
+    total
+}
+
+fn validate_output_metadata(path: &Path, max_bytes: u64) -> Result<u64, CompileFailure> {
+    let md = std::fs::symlink_metadata(path).map_err(|_| {
+        CompileFailure::new(
+            "missing_output",
+            format!("dex2oat produced no output {}", path.display()),
+        )
+    })?;
+    if !md.file_type().is_file() {
+        return Err(CompileFailure::new(
+            "invalid_output",
+            "dex2oat output is not a regular file",
+        ));
+    }
+    if md.len() == 0 {
+        return Err(CompileFailure::new(
+            "empty_output",
+            "dex2oat produced empty output",
+        ));
+    }
+    if md.len() > max_bytes {
+        return Err(CompileFailure::new(
+            "output_too_large",
+            "dex2oat output exceeds configured limit",
+        ));
+    }
+    Ok(md.len())
 }
 
 async fn run_compile(
@@ -829,20 +992,46 @@ async fn run_compile(
     let timeout = Duration::from_secs(cfg.dex2oat_timeout_seconds.max(1));
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
+    let mut monitor = tokio::time::interval(Duration::from_millis(100));
+    monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let disk_limit_bytes = cfg.worker_disk_quota_mb.saturating_mul(1024 * 1024);
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    let mut max_user_ticks = 0u64;
+    let mut max_sys_ticks = 0u64;
+    let mut max_rss_sampled_kb = 0u64;
     let mut forced_failure: Option<CompileFailure> = None;
-    let wait_join = tokio::select! {
-        res = &mut wait_task => res,
-        _ = &mut sleep => {
-            kill_process_tree(pid);
-            forced_failure = Some(CompileFailure::new("timeout", "dex2oat timed out"));
-            (&mut wait_task).await
-        }
-        _ = &mut cancel_fut => {
-            kill_process_tree(pid);
-            forced_failure = Some(CompileFailure::canceled());
-            (&mut wait_task).await
+    let wait_join = loop {
+        tokio::select! {
+            res = &mut wait_task => break res,
+            _ = &mut sleep => {
+                kill_process_tree(pid);
+                forced_failure = Some(CompileFailure::new("timeout", "dex2oat timed out"));
+                break (&mut wait_task).await;
+            }
+            _ = &mut cancel_fut => {
+                kill_process_tree(pid);
+                forced_failure = Some(CompileFailure::canceled());
+                break (&mut wait_task).await;
+            }
+            _ = monitor.tick() => {
+                let (u, st, rss) = sample_proc_tree(pid);
+                max_user_ticks = max_user_ticks.max(u);
+                max_sys_ticks = max_sys_ticks.max(st);
+                max_rss_sampled_kb = max_rss_sampled_kb.max(rss);
+                if disk_limit_bytes > 0 && dir_usage_bytes(workdir) > disk_limit_bytes {
+                    kill_process_tree(pid);
+                    forced_failure = Some(CompileFailure::new(
+                        "disk_quota_exceeded",
+                        "sandbox work directory exceeded configured disk quota",
+                    ));
+                    break (&mut wait_task).await;
+                }
+            }
         }
     };
+    diag.cpu_user_ms = (max_user_ticks.saturating_mul(1000) / clk_tck) as i64;
+    diag.cpu_sys_ms = (max_sys_ticks.saturating_mul(1000) / clk_tck) as i64;
+    diag.max_rss_kb = max_rss_sampled_kb as i64;
 
     let (out_bytes, out_trunc, out_total) = stdout_task.await.unwrap_or((Vec::new(), false, 0));
     let (err_bytes, err_trunc, err_total) = stderr_task.await.unwrap_or((Vec::new(), false, 0));
@@ -858,9 +1047,9 @@ async fn run_compile(
         Ok(Ok(info)) => {
             diag.exit_code = info.exit_code;
             diag.signal = info.signal;
-            diag.cpu_user_ms = info.cpu_user_ms;
-            diag.cpu_sys_ms = info.cpu_sys_ms;
-            diag.max_rss_kb = info.max_rss_kb;
+            diag.cpu_user_ms = diag.cpu_user_ms.max(info.cpu_user_ms);
+            diag.cpu_sys_ms = diag.cpu_sys_ms.max(info.cpu_sys_ms);
+            diag.max_rss_kb = diag.max_rss_kb.max(info.max_rss_kb);
             Ok(info)
         }
         Ok(Err(e)) => Err(CompileFailure::new("compile_error", e)),
@@ -896,38 +1085,11 @@ async fn run_compile(
             diag,
         );
     }
-    let oat_meta = match tokio::fs::metadata(&oat_host).await {
-        Ok(m) => m,
-        Err(_) => {
-            return (
-                Err(CompileFailure::new(
-                    "missing_output",
-                    "dex2oat produced no .dex output",
-                )),
-                diag,
-            )
-        }
-    };
-    let vdex_meta = match tokio::fs::metadata(&vdex_host).await {
-        Ok(m) => m,
-        Err(_) => {
-            return (
-                Err(CompileFailure::new(
-                    "missing_output",
-                    "dex2oat produced no .vdex output",
-                )),
-                diag,
-            )
-        }
-    };
-    if oat_meta.len() == 0 || vdex_meta.len() == 0 {
-        return (
-            Err(CompileFailure::new(
-                "empty_output",
-                "dex2oat produced empty output",
-            )),
-            diag,
-        );
+    if let Err(e) = validate_output_metadata(&oat_host, cfg.artifact_max_bytes) {
+        return (Err(e), diag);
+    }
+    if let Err(e) = validate_output_metadata(&vdex_host, cfg.artifact_max_bytes) {
+        return (Err(e), diag);
     }
     (Ok((vdex_host, oat_host, String::new())), diag)
 }
@@ -941,8 +1103,10 @@ fn build_artifact_bundle(
     cfg: &Config,
     signer: Option<&ArtifactSigner>,
 ) -> anyhow::Result<(Vec<u8>, Value, Option<String>)> {
-    let vdex = std::fs::read(vdex_path)?;
-    let oat = std::fs::read(oat_path)?;
+    let vdex = read_regular_output(vdex_path, cfg.artifact_max_bytes)
+        .map_err(|e| anyhow!("vdex output rejected: {e}"))?;
+    let oat = read_regular_output(oat_path, cfg.artifact_max_bytes)
+        .map_err(|e| anyhow!("dex output rejected: {e}"))?;
     let vdex_name = art_cache_name(&job.dex_path, "vdex");
     let dex_name = art_cache_name(&job.dex_path, "dex");
     let files_json = json!([
@@ -1705,5 +1869,27 @@ pub fn spawn(
     Workers {
         shutdown: tx,
         handles,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_regular_output_rejects_symlinks_and_oversize() {
+        let dir = std::env::temp_dir().join(format!("oatmeal-worker-test-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside");
+        std::fs::write(&outside, b"secretdata").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(read_regular_output(&link, 1024).is_err());
+        assert!(read_regular_output(&outside, 4).is_err());
+        assert_eq!(read_regular_output(&outside, 1024).unwrap(), b"secretdata");
+        let hard = dir.join("hard");
+        std::fs::hard_link(&outside, &hard).unwrap();
+        assert!(read_regular_output(&hard, 1024).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
