@@ -101,8 +101,12 @@ pub async fn load_catalog(dir: &Path) -> anyhow::Result<Vec<RuntimeRecord>> {
         .with_context(|| format!("read runtimes dir {}", dir.display()))?;
     while let Some(entry) = rd.next_entry().await? {
         let p = entry.path();
+        // ConfigMap/Secret volume entries are symlinks; follow to the real file.
         if p.extension().and_then(|e| e.to_str()) == Some("json")
-            && entry.file_type().await?.is_file()
+            && tokio::fs::metadata(&p)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false)
         {
             out.push(load_one(&p, dir).await?);
         }
