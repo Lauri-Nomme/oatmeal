@@ -380,7 +380,7 @@ Suggested coherent commit sequence for the implementation:
 - Profile capture may need a small ATL/ART/manager patch if `-Xprofile` semantics differ; phase 1
   does not depend on it.
 - APK upload size/privacy/security; sandboxing dex2oat and resource limits are mandatory.
-- `the service host` reachability/TLS/token provisioning from TV; no anonymous compile endpoint.
+- Service-host reachability/TLS/token provisioning from TV; no anonymous compile endpoint.
 - Postgres/CAS operational requirements (backups, credentials, disk quotas) must be configured via
   env; service fails fast if they are absent/invalid.
 - Language choice: the daemon is implemented in Rust (see [`language-choice.md`](language-choice.md));
