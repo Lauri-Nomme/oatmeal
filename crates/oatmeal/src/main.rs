@@ -51,36 +51,32 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     let workers = worker::spawn(pool.clone(), cfg_arc, state.cas.clone(), metrics);
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let api_handle = if cfg.roles.api {
-        let listener = tokio::net::TcpListener::bind((cfg.bind_addr, cfg.bind_port)).await?;
-        tracing::info!(addr = %cfg.bind_addr, port = cfg.bind_port, "http listening");
-        let app: Router = api::router(state.clone());
-        let mut stop_api = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            let res = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = stop_api.changed().await;
-            })
-            .await;
-            if let Err(e) = res {
-                tracing::error!(error = %e, "http server error");
-            }
-        }))
-    } else {
-        None
-    };
+    // Health endpoints are served by every role (API and worker) for probes; the API routes
+    // are only exposed publicly via the API service selector.
+    let listener = tokio::net::TcpListener::bind((cfg.bind_addr, cfg.bind_port)).await?;
+    tracing::info!(addr = %cfg.bind_addr, port = cfg.bind_port, "http listening");
+    let app: Router = api::router(state.clone());
+    let mut stop_api = shutdown_rx.clone();
+    let api_handle = tokio::spawn(async move {
+        let res = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop_api.changed().await;
+        })
+        .await;
+        if let Err(e) = res {
+            tracing::error!(error = %e, "http server error");
+        }
+    });
 
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutdown requested");
     let _ = shutdown_tx.send(true);
     let _ = workers.shutdown.send(true);
 
-    if let Some(h) = api_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(cfg.shutdown_grace_seconds), h).await;
-    }
+    let _ = tokio::time::timeout(Duration::from_secs(cfg.shutdown_grace_seconds), api_handle).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.shutdown_grace_seconds);
     for h in workers.handles {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
