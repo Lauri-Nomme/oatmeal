@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use axum::Router;
 use oatmeal_core::config::Config;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
 use crate::state::AppState;
@@ -71,7 +72,7 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         }
     });
 
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown().await;
     tracing::info!("shutdown requested");
     let _ = shutdown_tx.send(true);
     let _ = workers.shutdown.send(true);
@@ -91,6 +92,15 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     // Drain in-flight requests handled by axum graceful shutdown above.
     let _ = shutdown_rx.changed().await;
     Ok(())
+}
+
+async fn wait_for_shutdown() {
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
 }
 
 async fn migrate(cfg: Config) -> anyhow::Result<()> {
