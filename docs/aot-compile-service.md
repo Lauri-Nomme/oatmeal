@@ -6,7 +6,7 @@ Status: design (2026-12-27). See also:
 - [`configuration.md`](configuration.md) — environment-only configuration catalog and systemd/nginx examples
 - [`observability.md`](observability.md) — collectd metrics, structured logging, audit log, health checks
 - [`testing.md`](testing.md) — unit and (primary) integration test architecture, scenarios, fixtures
-- [`language-choice.md`](language-choice.md) — Python vs Rust analysis and decision
+- [`language-choice.md`](language-choice.md) — Rust daemon language decision and stack
 
 Goal: let an ATL WebOS TV (or a host-side tool acting for it) submit an **ART profile / trace** for
 an Android app; `oatmeal` runs the TV runtime's `dex2oat` in a sandbox on the service host and returns
@@ -320,8 +320,8 @@ addition to TLS + SHA-256.
 
 ## 7. TV client flow (ATL manager integration)
 
-Small Python client using the manager's bundled Python 3.13 (or wired into `nrmgr.py` as an
-"Optimize from server" action):
+TV-side client (Python, using the manager's bundled Python 3.13, or wired into `nrmgr.py` as an
+"Optimize from server" action; the daemon is Rust):
 
 1. Read local runtime fingerprint (`rt/atl/IMAGE`, boot.art/oat hashes, runtime jars/dex2oat hash,
    manager's `prep_stamp()`), appid, APK sha256, `classes*.dex` CRC32s; refuse while app runs or
@@ -383,6 +383,5 @@ Suggested coherent commit sequence for the implementation:
 - `the service host` reachability/TLS/token provisioning from TV; no anonymous compile endpoint.
 - Postgres/CAS operational requirements (backups, credentials, disk quotas) must be configured via
   env; service fails fast if they are absent/invalid.
-- Language choice: architecture is language-neutral (the scalable contract is HTTP + Postgres +
-  CAS + worker sandbox); Python remains the recommended MVP implementation, see
-  [`language-choice.md`](language-choice.md).
+- Language choice: the daemon is implemented in Rust (see [`language-choice.md`](language-choice.md));
+  the TV-side client remains Python, synchronized by protocol/profile/cache-key golden vectors.

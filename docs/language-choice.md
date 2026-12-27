@@ -1,71 +1,84 @@
-# Daemon language: Python vs Rust
+# Language decision: Rust for the oatmeal daemon
 
-Decision for the `oatmeal` daemon (the host-side HTTP service + worker orchestrator behind
-the service `/aot/`). Both toolchains are available on the build host: Python 3.13/3.14 (with `aiohttp`,
-`flask`, `tornado`) and Rust (`cargo`/`rustc`).
+Status: decided (2026-12-27). The service daemon (API + worker orchestrator) is implemented in
+**Rust**. The TV-side ATL manager/client remains Python (it uses the manager's bundled Python 3.13
+and talks HTTP to the daemon); protocol/cache-key/profile golden test vectors keep both sides
+compatible.
 
-## What the daemon actually does
+## Why Rust for this design
 
-- Serves a handful of HTTP endpoints: capability JSON, streaming content-addressed blob
-  `HEAD`/`PUT`/`GET` (APK up to ~250 MB, profile up to 16 MB), artifact bundle downloads,
-  compile job submission/polling.
-- Validates a JSON manifest, hashes streams (SHA-256), checks a compressed ART profile format
-  (`pro\0 010\0`, zlib, dex names/CRCs) against the APK, builds/reads tar+zstd bundles.
-- Uses SQLite for jobs/dedupe/GC metadata and a filesystem CAS under `/nvdata/atl-aot/`.
-- Spawns and monitors **out-of-process** workers: `qemu-arm` + the TV runtime's `dex2oat-nr`
-  inside a mount/network namespace with rlimits/timeouts. The real CPU work (dex2oat under TCG)
-  happens in those child processes, not in the daemon's runtime.
-- Serves one TV today (maybe a few TVs later); concurrent compile jobs are intentionally small
-  (1–2) because compile RAM/CPU is the bottleneck.
+The service is deliberately designed for robustness and horizontal scale from day one:
+stateless API replicas behind nginx, PostgreSQL job queue/leases, streaming 256 MB blob uploads,
+untrusted APK/profile parsing, sandboxed child compilation, audit/metrics, and integration-heavy
+testing. That profile fits Rust well:
 
-## Comparison
+- **Memory safety under untrusted input**: HTTP headers/JSON manifests, compressed ART profile
+  parsing, zip/SHA/zstd/tar handling are memory-safe without depending on GC; the remaining C++
+  parser (`dex2oat`) runs in a separate sandboxed process.
+- **Strong types for the contracts that must match the TV**: manifest schema, canonical cache key,
+  job state machine, blob/artifact identifiers, metric names, config schema, RFC 7807 errors.
+  Type-safe state transitions reduce the risk of illegal SQL/queue states.
+- **Predictable streaming/memory behavior**: `axum`/`hyper` + `tokio` streams request/response
+  bodies with bounded buffers; no risk of accidentally loading the 141 MB APK into RAM.
+- **Concurrency and reliability**: `tokio` handles many concurrent uploads/polls/worker loops;
+  `sqlx` async PostgreSQL pool + LISTEN/NOTIFY; `tokio::process` supervises sandboxed `dex2oat`
+  with timeouts, signals and heartbeats; graceful shutdown is explicit.
+- **Deployment**: a single static (musl or glibc-matched) binary for systemd/containers, no Python
+  venv/runtime drift on the host, predictable startup/shutdown.
+- **Observability ecosystem**: `tracing` + `tracing-subscriber` JSON logs with span fields
+  (`request_id`, `job_id`, `actor`); `metrics` facade/custom recorder exported to collectd;
+  structured error types.
+- **This is an explicit learning exercise** in robust/scale systems design; Rust's compiler
+  catches many protocol/lifecycle mistakes while the architecture is still small.
 
-| Dimension | Python | Rust |
-|---|---|---|
-| **Time to MVP** | Very fast: `aiohttp`/`flask` (already installed), stdlib `hashlib`, `zlib`, `tarfile`, `sqlite3`, `subprocess`; manager already has profile rewrite/validation logic to copy or share. | Slower: `axum`/`hyper`, `tokio`, `serde`, `sha2`, `zstd`, `tar`, `rusqlite`/`sqlx`; must hand-port the ART profile binary parser and cache-key canonicalization carefully. |
-| **Code reuse with TV/client/manager** | High: ATL manager (`nrmgr.py`) and the TV-side Python client use the same Python; share `_profile_for_app`, `_art_name`, `prep_stamp`, canonical JSON/cache-key tests directly. | Low on the TV (client must stay Python or a C/armel helper); protocol/canonicalization duplicated unless generated from a schema and checked with shared vectors. |
-| **HTTP / large streaming I/O** | Fine at home scale; with `aiohttp`/streaming or sync worker threads; nginx terminates TLS and uses `proxy_request_buffering off`. Care needed not to read whole APK into memory; `hashlib`/zlib are C-speed. | Excellent: predictable memory, zero-copy/tokio streaming, mature single-binary server, easy high concurrency if it ever becomes public/multi-tenant. |
-| **CPU-bound parsing/hashing** | SHA-256/zlib in C; Python overhead per chunk is small compared with qemu-arm `dex2oat` runtime (seconds–minutes). Fine for 250 MB upload with 1 MB chunks. | Faster and lower overhead, but not the bottleneck unless upload throughput or many concurrent clients dominates. |
-| **Reliability / safety on untrusted input** | Memory-safe interpreter, but C extensions and custom parsing mistakes; sandboxing of `dex2oat` is the primary defense either way. | Memory safety by construction for HTTP/JSON/profile parsing; still must sandbox `dex2oat` (a C++ parser) identically. Security gain is incremental, not a substitute for the sandbox. |
-| **Deployment / ops** | Needs a venv + Python version pin (host already has 3.13/3.14; can run in venv/systemd); easy to inspect/patch. | Single static binary, clean systemd unit, no runtime deps; harder to tweak in a hurry unless toolchain/build kept current. |
-| **Maintainability** | Concise, easy to script/debug, huge ecosystem; dynamic typing needs tests for protocol/cache-key stability. | Strong types catch manifest/protocol bugs early and refactors are safer; more upfront structure/boilerplate and we need Rust familiarity for `bwrap`/process supervision (`Command`, `pre_exec` rlimits). |
-| **Fit for future scale** | Adequate for LAN/1–few TVs. If service becomes a public multi-tenant compiler or handles thousands of jobs/uploads, revisit. | Best fit if it becomes a durable public service, needs high concurrency/large uploads, or you want one audited binary. |
+## Why not Python for the daemon now
 
-## Recommendation
+Python would have been the faster MVP (and remains useful for the TV client/manager and quick
+prototypes), but the chosen requirements shift the balance toward Rust:
 
-**Start with Python for the daemon MVP**, especially because:
+- A public-ish, long-lived, multi-instance service parsing untrusted files benefits from memory
+  safety and stronger types.
+- Streaming large uploads/downloads and concurrent workers are more naturally expressed in
+  `axum`/`tokio` with backpressure.
+- The early Python advantage of sharing profile-rewrite/cache-key code with the TV client is
+  reduced by writing the wire format and golden vectors down explicitly; those vectors are tested
+  on both sides.
+- Dependency/ops simplicity: one daemon binary rather than a pinned Python venv + C extension
+  versions.
 
-1. The design's complexity is in protocol, profile validation, sandbox orchestration and ART
-   compatibility — not Python-level throughput. `dex2oat` under `qemu-arm` (and disk I/O) dominates
-   latency by orders of magnitude.
-2. The TV-side client and ATL manager are Python; sharing the ART profile rewriting, cache-key
-   canonicalization and test vectors between daemon and client avoids subtle mismatches (a
-   mismatched key simply causes cache misses, but a mismatched profile rewrite causes compile
-   rejection).
-3. `aiohttp` + SQLite + filesystem CAS + `subprocess` + `bubblewrap`/`unshare` is a small amount of
-   code; `aiohttp` is already installed on the build host, and systemd + venv deployment is routine.
-4. Iterating on ART quirks (`.vdex`/`.odex` names, `.atl-prep`, profile formats, runtime
-   fingerprints) will involve frequent small changes and TV tests; Python's edit-test loop is faster.
+The ART/compiler behavior still dominates compile latency, so Rust is not chosen for raw CPU
+speed; it is chosen for correctness, predictability, and maintainability at scale.
 
-**Guardrails if choosing Python**: stream blobs in chunks (never load the 141 MB APK in RAM),
-offload blocking file/hash work to a thread pool (or run a small threaded worker), keep job state
-in SQLite with atomic renames, enforce upload/profile limits before parsing, and keep all
-`dex2oat` execution out-of-process in the sandbox. Put the protocol/cache-key logic in a shared
-module with a golden-vector test that the TV client can also run.
+## Reference Rust stack (all choices justified in design docs)
 
-**When to switch or choose Rust up front**:
+| Concern | Choice |
+|---|---|
+| Async runtime | `tokio` |
+| HTTP server / middleware | `axum` (or `hyper` directly), `tower` middleware for request IDs, auth, body limits, tracing |
+| PostgreSQL | `sqlx` (async pool, runtime-checked queries or checked offline metadata, `sqlx::migrate!`); `PgListener` for LISTEN/NOTIFY |
+| Config | custom `Config::from_env()` with `serde` validation; strict required allowlist, unknown `OATMEAL_*` rejected, **no code defaults for operational settings** |
+| Logging | `tracing` + `tracing-subscriber` JSON formatter to stdout/file; request/job spans |
+| Metrics | `metrics` facade + custom collectd exporter (unixsock `PUTVAL` / collectd network protocol; bounded queue, no request-path blocking) |
+| Crypto/hashes | `sha2`, `hex`, constant-time comparison (`subtle`) for token hashes; optional `ed25519-dalek` for artifact manifest signatures |
+| Compression/archive | `zstd`, `tar` (streaming) |
+| IDs | `uuid` v7 feature (time-ordered UUIDs for jobs/requests) |
+| JSON | `serde`, `serde_json` (canonical cache-key serialization via explicit `CanonicalManifest` serializer, not map iteration order) |
+| Filesystem/CAS | `tokio::fs` + atomic rename/publish; S3 via `aws-sdk-s3` (or `object_store` crate) behind a `Cas` trait |
+| Sandbox/worker | `tokio::process::Command` invoking `bwrap`/`unshare`; `nix`/`rustix` for rlimits/signals; no shell interpolation |
+| Testing | built-in `#[test]` / `#[tokio::test]`; integration tests under `tests/` spawning the real binary against real PostgreSQL/sandbox/collectd fixtures (see [`testing.md`](testing.md)) |
 
-- The service becomes public/internet-facing with multiple untrusted users, high upload volume, or
-  strict concurrency/availability requirements.
-- You need a single static binary for deployment or want memory-safety for the HTTP/JSON/profile
-  parsing layer under a formal threat model.
-- You want long-lived WebSocket/streaming connections, resumable uploads at scale, or tight
-  latency/memory bounds measured under load.
-- The team is comfortable maintaining Rust and the protocol is frozen enough that the lack of
-  shared Python code with the TV client no longer matters.
+## Tradeoffs / guardrails
 
-**Possible hybrid/path**: implement the MVP in Python, define the protocol + cache-key/profile
-golden vectors first, and if load or scope grows, rewrite only the HTTP/CAS front-end in Rust while
-keeping the same artifacts/runtime/worker contract (or keep the Rust daemon calling the same
-sandbox helper). Do not rewrite prematurely: on one TV the bottleneck is `dex2oat`/sandbox/eMMC, not
-the daemon language.
+- **Compile-time / iteration cost**: use a modular workspace (`oatmeal-core` for config/protocol/
+  cache-key/profile logic, `oatmeal` binary for API/worker) so unit tests stay fast; integration
+  tests carry the real confidence.
+- **No shared Rust/Python code with the TV client**: define the manifest/cache-key/profile/protocol
+  spec and commit golden test vectors (`tests/fixtures/golden/`) consumed by both the Rust daemon
+  tests and the Python TV client tests. The TV client must not guess canonicalization.
+- **`sqlx` compile-time macros** require a database or `.sqlx` offline cache; either commit the
+  offline query metadata after migration changes, or use runtime `sqlx::query` for queries whose
+  SQL is verified by integration tests against real PostgreSQL.
+- **Async pitfalls**: never block Tokio worker threads with synchronous hashing/compression/epoll
+  work; use `spawn_blocking` or async streaming APIs; enforce bounded channels/buffers.
+- **TV runtime compatibility remains the hard part**: Rust makes the service robust, not the ART
+  quirks; integration tests with the real `qemu-arm` + `dex2oat-nr` runtime are mandatory.
