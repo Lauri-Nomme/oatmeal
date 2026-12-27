@@ -37,6 +37,18 @@ configured bind address; the `/v1/...` API is mounted at the root and intended t
 for the runtime catalog format and [`docs/aot-compile-service.md`](docs/aot-compile-service.md) for
 the API contract.
 
+## Container image
+
+```sh
+docker build -t oatmeal:local .
+# include a git revision when building outside a git checkout:
+docker build --build-arg OATMEAL_VERSION="$(git rev-parse --short=12 HEAD)" -t oatmeal:local .
+```
+
+The runtime stage is Debian slim with `bubblewrap`, `qemu-user`, and `util-linux`; the daemon runs
+as non-root uid/gid `10001` with `serve` as the default command. `/var/lib/oatmeal` holds CAS,
+staging and work directories; mount the runtime catalog and token file read-only via configuration.
+
 ## Tests
 
 ```sh

@@ -156,7 +156,7 @@ documented reset. High-cardinality per-app/runtime reporting is via audit/logs/D
 ## 4. Health / readiness and graceful behavior
 
 - `GET /health/live` — 200 if process/event loop alive; not tied to DB/CAS/collectd.
-- `GET /health/ready` — 200 only when:
+- `GET /health/ready` — 200 only when (response includes `version` as well):
   - PostgreSQL `SELECT 1` succeeds within env timeout and schema version matches
     `OATMEAL_DB_SCHEMA_VERSION`;
   - CAS backend read/write probe succeeds (create/read/delete a small probe object or stat root);

@@ -206,7 +206,7 @@ async fn audit_pool(
 }
 
 pub async fn health_live() -> impl IntoResponse {
-    Json(json!({"status": "ok"}))
+    Json(json!({"status": "ok", "version": crate::VERSION}))
 }
 
 pub async fn health_ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -284,7 +284,11 @@ pub async fn health_ready(State(state): State<Arc<AppState>>) -> impl IntoRespon
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let body = Json(json!({"status": if ok { "ready" } else { "not_ready" }, "checks": checks}));
+    let body = Json(json!({
+        "status": if ok { "ready" } else { "not_ready" },
+        "version": crate::VERSION,
+        "checks": checks
+    }));
     (status, body)
 }
 
@@ -320,6 +324,7 @@ pub async fn capabilities(
         .collect();
     Ok(Json(json!({
         "schema": "atl-aot/1",
+        "version": crate::VERSION,
         "runtimes": runtimes,
         "limits": {
             "blob_max_bytes": state.cfg.blob_max_bytes,

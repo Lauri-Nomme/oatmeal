@@ -377,6 +377,24 @@ async fn full_compile_and_download_flow() {
         .await
         .unwrap();
     assert_eq!(live.status(), 200);
+    let live_json: Value = live.json().await.unwrap();
+    let version = live_json["version"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !version.is_empty(),
+        "health/live must include version: {live_json}"
+    );
+    let ready: Value = client
+        .get(format!("{base}/health/ready"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready["version"], version);
     let unauth = client
         .get(format!("{base}/v1/capabilities"))
         .send()
@@ -395,6 +413,7 @@ async fn full_compile_and_download_flow() {
     let fingerprint = runtime["fingerprint"].as_str().unwrap().to_string();
     let image = runtime["image"].as_str().unwrap().to_string();
     assert_eq!(caps_json["schema"], "atl-aot/1");
+    assert_eq!(caps_json["version"], version);
 
     // upload blobs
     let apk_bytes = std::fs::read(apk_fixture()).unwrap();

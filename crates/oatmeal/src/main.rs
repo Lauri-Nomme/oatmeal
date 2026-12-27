@@ -20,10 +20,13 @@ use tokio::sync::watch;
 
 use crate::state::AppState;
 
+pub const VERSION: &str = env!("OATMEAL_GIT_VERSION");
+
 async fn serve(cfg: Config) -> anyhow::Result<()> {
     let _log_guard = logging::init_logging_single(&cfg)?;
     tracing::info!(
         service = "oatmeal",
+        version = VERSION,
         env = %cfg.env,
         api = cfg.roles.api,
         worker = cfg.roles.worker,
@@ -99,7 +102,11 @@ async fn migrate(cfg: Config) -> anyhow::Result<()> {
     let pool = db::connect_with_retry(&cfg).await?;
     db::migrate(&pool).await?;
     let version = db::schema_version(&pool).await?;
-    tracing::info!(schema_version = version, "migrations applied");
+    tracing::info!(
+        version = VERSION,
+        schema_version = version,
+        "migrations applied"
+    );
     Ok(())
 }
 
