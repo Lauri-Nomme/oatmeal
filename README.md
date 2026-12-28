@@ -15,6 +15,7 @@ compilation.
 - Testing (integration-first): [`docs/testing.md`](docs/testing.md)
 - Language decision (Rust): [`docs/language-choice.md`](docs/language-choice.md)
 - Security review: [`docs/security-review.md`](docs/security-review.md)
+- TV-side Python client: [`client/README.md`](client/README.md)
 
 Status: stage-1 daemon implemented (Rust workspace, PostgreSQL migrations/queue, filesystem CAS,
 streaming blob API, compile jobs with leases/heartbeats/reaper/backoff, sandboxed `bwrap`/`unshare`

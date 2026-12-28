@@ -33,7 +33,9 @@ pub enum ProfileKind {
 /// Returns the ATL-qualified dex name for a bare or already-qualified profile entry, or the
 /// matching APK entry key.
 fn entry_names(name: &str) -> Option<(String, String)> {
-    // returns (apk_entry, qualified_dex_key)
+    // Returns (apk_entry, qualified_dex_key). Runtime profiles may carry the full dex
+    // location path; only the basename app.apk / app.apk!classesN.dex is meaningful here.
+    let base = name.rsplit('/').next().unwrap_or(name);
     if name == "classes.dex" {
         return Some(("classes.dex".to_string(), "app.apk".to_string()));
     }
@@ -47,10 +49,10 @@ fn entry_names(name: &str) -> Option<(String, String)> {
             }
         }
     }
-    if name == "app.apk" {
+    if base == "app.apk" {
         return Some(("classes.dex".to_string(), "app.apk".to_string()));
     }
-    if let Some(rest) = name.strip_prefix("app.apk!") {
+    if let Some(rest) = base.strip_prefix("app.apk!") {
         if rest.starts_with("classes") && rest.ends_with(".dex") {
             let mid = &rest["classes".len()..rest.len() - 4];
             if !mid.is_empty()
@@ -58,7 +60,7 @@ fn entry_names(name: &str) -> Option<(String, String)> {
                 && !mid.starts_with('0')
                 && mid != "1"
             {
-                return Some((rest.to_string(), name.to_string()));
+                return Some((rest.to_string(), format!("app.apk!{rest}")));
             }
         }
     }
