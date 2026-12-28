@@ -42,7 +42,7 @@ in `.env.example` / deployment units, not in code defaults.
 | `OATMEAL_BIND_ADDR` | `127.0.0.1` | HTTP bind address (loopback behind nginx; `0.0.0.0` only in containers). |
 | `OATMEAL_BIND_PORT` | `8795` | HTTP listen port. |
 | `OATMEAL_PUBLIC_BASE_PATH` | `/aot` | Prefix used in returned links/redirects; nginx strips it before proxy. |
-| `OATMEAL_TRUSTED_PROXY_CIDRS` | `127.0.0.1/32,::1/128` | Forwarded headers trusted only from these. |
+| `OATMEAL_TRUSTED_PROXY_CIDRS` | `127.0.0.1/32,::1/128` | Trusted proxy CIDRs. Only when the socket peer is in these ranges are `X-Real-IP` (preferred, overwritten by edge nginx) and `X-Forwarded-For` (right-to-left, skipping trusted hops) used for audit/log client IPs; otherwise the socket peer IP is used. |
 | `OATMEAL_REQUEST_ID_HEADER` | `X-Request-Id` | Incoming header accepted/generated, propagated to logs/audit. |
 | `OATMEAL_SHUTDOWN_GRACE_SECONDS` | `30` | Max graceful drain on SIGTERM/SIGINT. |
 | `OATMEAL_HTTP_READ_TIMEOUT_SECONDS` | `60` | Per-request read timeout. |

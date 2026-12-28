@@ -707,6 +707,28 @@ async fn full_compile_and_download_flow() {
             .await
             .unwrap();
     assert!(count.0 >= 1);
+
+    // Trusted proxy headers resolve the real client IP for audit records.
+    let realip_blob = b"real-client-ip-test".to_vec();
+    let realip_sha = oatmeal_core::cache_key::sha256_hex(&realip_blob);
+    let realip_resp = client
+        .put(format!("{base}/v1/blobs/{realip_sha}"))
+        .bearer_auth(TEST_TOKEN)
+        .header("x-real-ip", "203.0.113.77")
+        .header("x-forwarded-for", "198.51.100.1, 203.0.113.77")
+        .body(realip_blob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(realip_resp.status(), 201);
+    let (audit_ip,): (String,) = sqlx::query_as(
+        "SELECT host(source_ip) FROM audit_log WHERE action='blob.put' AND resource_id=$1 LIMIT 1",
+    )
+    .bind(&realip_sha)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_ip, "203.0.113.77");
     pool.close().await;
     cleanup_database(&server).await;
     let _ = std::io::stderr().flush();

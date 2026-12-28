@@ -4,6 +4,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context};
 use oatmeal_core::auth::{parse_token_file, Actor};
 use oatmeal_core::config::{AuthMode, Config};
+use oatmeal_core::net::TrustedProxies;
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
@@ -20,6 +21,7 @@ pub struct AppState {
     pub upload_slots: Arc<Semaphore>,
     pub metrics: Arc<Metrics>,
     pub signer: Option<Arc<ArtifactSigner>>,
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl AppState {
@@ -60,10 +62,13 @@ impl AppState {
         tracing::info!(count = catalog.len(), "runtime catalog loaded");
 
         let upload_slots = Arc::new(Semaphore::new(cfg.max_concurrent_uploads));
+        let trusted_proxies = TrustedProxies::parse(&cfg.trusted_proxy_cidrs)
+            .context("parse OATMEAL_TRUSTED_PROXY_CIDRS")?;
         Ok(Arc::new(Self {
             upload_slots,
             metrics,
             signer,
+            trusted_proxies,
             tokens: Arc::new(tokens),
             cfg: Arc::new(cfg),
             pool,

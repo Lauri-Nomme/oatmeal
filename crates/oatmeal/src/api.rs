@@ -116,8 +116,13 @@ pub async fn request_context(
     resp
 }
 
-fn client_ip(peer: SocketAddr) -> String {
-    peer.ip().to_string()
+fn client_ip(state: &AppState, peer: SocketAddr, headers: &axum::http::HeaderMap) -> String {
+    let x_real_ip = headers.get("x-real-ip").and_then(|v| v.to_str().ok());
+    let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    state
+        .trusted_proxies
+        .resolve(peer.ip(), x_real_ip, xff)
+        .to_string()
 }
 
 fn user_agent(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -298,7 +303,7 @@ pub async fn capabilities(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let ip = client_ip(peer);
+    let ip = client_ip(&state, peer, &headers);
     let ua = user_agent(&headers);
     let _actor = require_actor(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     let rows = sqlx::query_as::<_, (String, String, String, String, String, String, Vec<String>, String)>(
@@ -361,7 +366,7 @@ pub async fn blob_head(
     headers: axum::http::HeaderMap,
     Path(sha): Path<String>,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(peer);
+    let ip = client_ip(&state, peer, &headers);
     let ua = user_agent(&headers);
     let _actor = require_actor(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     let sha = validate_digest_path(&sha)?;
@@ -397,7 +402,7 @@ pub async fn blob_put(
     req: Request,
 ) -> Result<Response, ApiError> {
     let headers_snapshot = req.headers().clone();
-    let ip = client_ip(peer);
+    let ip = client_ip(&state, peer, &headers_snapshot);
     let ua = user_agent(&headers_snapshot);
     let actor = require_actor(&state, &headers_snapshot, &req_id, &ip, ua.as_deref()).await?;
     let sha = validate_digest_path(&sha)?;
@@ -730,8 +735,8 @@ pub async fn compile(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(peer);
     let headers = req.headers().clone();
+    let ip = client_ip(&state, peer, &headers);
     let ua = user_agent(&headers);
     let actor = actor_ctx(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     let idempotency_key = headers
@@ -1074,7 +1079,7 @@ pub async fn job_get(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let ip = client_ip(peer);
+    let ip = client_ip(&state, peer, &headers);
     let ua = user_agent(&headers);
     let actor = actor_ctx(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     let id: Uuid = id
@@ -1090,7 +1095,7 @@ pub async fn job_delete(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(peer);
+    let ip = client_ip(&state, peer, &headers);
     let ua = user_agent(&headers);
     let actor = actor_ctx(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     let id: Uuid = id
@@ -1175,7 +1180,7 @@ pub async fn artifact_get(
     Path(key): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(peer);
+    let ip = client_ip(&state, peer, &headers);
     let ua = user_agent(&headers);
     let actor = actor_ctx(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     let key = validate_key_path(&key)?;
@@ -1337,7 +1342,7 @@ pub async fn blob_get(
     Path(sha): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(peer);
+    let ip = client_ip(&state, peer, &headers);
     let ua = user_agent(&headers);
     let actor = actor_ctx(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     if !actor.admin {
@@ -1401,7 +1406,7 @@ pub async fn job_attempts_get(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let ip = client_ip(peer);
+    let ip = client_ip(&state, peer, &headers);
     let ua = user_agent(&headers);
     let actor = actor_ctx(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     let id: Uuid = id

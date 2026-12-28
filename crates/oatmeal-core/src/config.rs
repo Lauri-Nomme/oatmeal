@@ -337,12 +337,18 @@ impl Config {
                 reason: "must start with / and not end with /".into(),
             });
         }
-        let trusted_proxy_cidrs = take(&mut m, "OATMEAL_TRUSTED_PROXY_CIDRS")?
+        let trusted_proxy_cidrs: Vec<String> = take(&mut m, "OATMEAL_TRUSTED_PROXY_CIDRS")?
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+        crate::net::TrustedProxies::parse(&trusted_proxy_cidrs).map_err(|e| {
+            ConfigError::Invalid {
+                key: "OATMEAL_TRUSTED_PROXY_CIDRS".into(),
+                reason: e.to_string(),
+            }
+        })?;
         let request_id_header = non_empty(
             "OATMEAL_REQUEST_ID_HEADER",
             take(&mut m, "OATMEAL_REQUEST_ID_HEADER")?,
