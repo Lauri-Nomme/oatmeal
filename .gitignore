@@ -1,3 +1,7 @@
 /target/
 /tests/.tmp/
 *.log
+
+# Python bytecode from local client tests
+__pycache__/
+*.pyc

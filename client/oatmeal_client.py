@@ -691,6 +691,24 @@ def cache_dir_for(app_dir):
     return p
 
 
+def atomic_write(path, data, mode=0o644):
+    """Write via temp+rename when the directory is writable, else overwrite an existing writable file."""
+    try:
+        tmp = path + ".oatmeal.tmp." + rand_hex(4)
+        with open(tmp, "w") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        return
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        with open(path, "w") as f:
+            f.write(data)
+
+
 def install_artifact(app_dir, manager_root, runtime, extracted, expected, manifest, signing):
     cache = cache_dir_for(app_dir)
     staging = os.path.dirname(next(iter(extracted.values())))
@@ -752,11 +770,7 @@ def install_artifact(app_dir, manager_root, runtime, extracted, expected, manife
             pass
         st["STARTUP"] = "speed"
         text = "".join("%s=%s\n" % kv for kv in sorted(st.items()))
-        tmp = settings_path + ".oatmeal.tmp"
-        with open(tmp, "w") as f:
-            f.write(text)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, settings_path)
+        atomic_write(settings_path, text, 0o644)
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         state = {
             "schema": "atl-aot-install/1",
@@ -770,12 +784,12 @@ def install_artifact(app_dir, manager_root, runtime, extracted, expected, manife
             "files": manifest.get("files"),
             "signature": (json.loads(signing) if signing else None),
         }
+        state_text = json.dumps(state, indent=2, sort_keys=True)
         for path in (os.path.join(app_dir, "run", "oatmeal.json"), os.path.join(app_dir, "run", "oatmeal.last.json")):
-            tmp = path + ".oatmeal.tmp"
-            with open(tmp, "w") as f:
-                json.dump(state, f, indent=2, sort_keys=True)
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, path)
+            try:
+                atomic_write(path, state_text, 0o644)
+            except OSError as e:
+                print("oatmeal-client: warning: cannot write %s: %s" % (path, e), file=sys.stderr)
     except Exception:
         for name in installed:
             dst = os.path.join(cache, name)
@@ -918,7 +932,7 @@ def optimize(args):
         "expected_public_key": pinned,
         "artifact_max_bytes": int(limits.get("artifact_max_bytes", 512 * 1024 * 1024)),
     }
-    staging = tempfile.mkdtemp(prefix="oatmeal-client-", dir=os.path.join(app_dir, "run"))
+    staging = tempfile.mkdtemp(prefix="oatmeal-client-")
     try:
         bundle_path = os.path.join(staging, "artifact.tar.zst")
         status, _, _ = http.download("/v1/artifacts/" + cache_key, bundle_path, timeout=300)
