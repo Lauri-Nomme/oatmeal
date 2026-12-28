@@ -127,6 +127,7 @@ pub struct Config {
     pub artifact_signing_enabled: bool,
     pub artifact_signing_key_file: PathBuf,
     pub artifact_signing_key_id: String,
+    pub artifact_signing_public_key: String,
     pub job_log_max_bytes: usize,
     pub blob_retention_days: u64,
     pub artifact_retention_days: u64,
@@ -504,6 +505,7 @@ impl Config {
         let artifact_signing_key_file =
             PathBuf::from(take(&mut m, "OATMEAL_ARTIFACT_SIGNING_KEY_FILE")?);
         let artifact_signing_key_id = take(&mut m, "OATMEAL_ARTIFACT_SIGNING_KEY_ID")?;
+        let artifact_signing_public_key = take(&mut m, "OATMEAL_ARTIFACT_SIGNING_PUBLIC_KEY")?;
         let job_log_max_bytes = parse_usize(
             "OATMEAL_JOB_LOG_MAX_BYTES",
             &take(&mut m, "OATMEAL_JOB_LOG_MAX_BYTES")?,
@@ -849,11 +851,15 @@ impl Config {
         }
         if artifact_signing_enabled
             && (artifact_signing_key_file.as_os_str().is_empty()
-                || artifact_signing_key_id.trim().is_empty())
+                || artifact_signing_key_id.trim().is_empty()
+                || artifact_signing_public_key.len() != 64
+                || !artifact_signing_public_key
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit()))
         {
             return Err(ConfigError::Invalid {
-                key: "OATMEAL_ARTIFACT_SIGNING_KEY_FILE/ID".into(),
-                reason: "required when artifact signing is enabled".into(),
+                key: "OATMEAL_ARTIFACT_SIGNING_KEY_FILE/ID/PUBLIC_KEY".into(),
+                reason: "key file, key id and 64-hex public key are required when artifact signing is enabled".into(),
             });
         }
         if blob_max_bytes == 0
@@ -932,6 +938,7 @@ impl Config {
             artifact_signing_enabled,
             artifact_signing_key_file,
             artifact_signing_key_id,
+            artifact_signing_public_key,
             job_log_max_bytes,
             blob_retention_days,
             artifact_retention_days,

@@ -327,12 +327,12 @@ pub async fn capabilities(
             })
         })
         .collect();
-    let signing = match &state.signer {
+    let signing = match &state.signing {
         Some(s) => json!({
             "enabled": true,
             "algorithm": "ed25519",
-            "key_id": s.key_id(),
-            "public_key": s.public_key_hex(),
+            "key_id": s.key_id,
+            "public_key": s.public_key,
         }),
         None => json!({"enabled": false}),
     };
@@ -931,6 +931,11 @@ pub async fn compile(
                     .fetch_optional(&state.pool)
                     .await?;
                     if let Some((bundle_sha, size, files, signature)) = row {
+                        if state.cfg.artifact_signing_enabled && signature.is_none() {
+                            return Err(ApiError::conflict(
+                                "existing artifact is unsigned; resubmit without the old Idempotency-Key",
+                            ));
+                        }
                         let body = artifact_response_json(
                             &state,
                             &rk,
@@ -1184,13 +1189,13 @@ pub async fn artifact_get(
     let ua = user_agent(&headers);
     let actor = actor_ctx(&state, &headers, &req_id, &ip, ua.as_deref()).await?;
     let key = validate_key_path(&key)?;
-    let row: Option<(String, i64, Value)> = sqlx::query_as(
-        "SELECT bundle_sha256, bundle_size, files FROM artifacts WHERE cache_key=$1 AND state='committed'",
+    let row: Option<(String, i64, Value, Option<String>)> = sqlx::query_as(
+        "SELECT bundle_sha256, bundle_size, files, signature FROM artifacts WHERE cache_key=$1 AND state='committed'",
     )
     .bind(&key)
     .fetch_optional(&state.pool)
     .await?;
-    let Some((bundle_sha, _bundle_size, files)) = row else {
+    let Some((bundle_sha, _bundle_size, files, signature)) = row else {
         let _ = audit_pool(
             &state,
             &req_id,
@@ -1206,6 +1211,22 @@ pub async fn artifact_get(
         .await;
         return Err(ApiError::not_found("artifact not found"));
     };
+    if state.cfg.artifact_signing_enabled && signature.is_none() {
+        let _ = audit_pool(
+            &state,
+            &req_id,
+            &actor.name,
+            "artifact.get",
+            "artifact",
+            Some(&key),
+            "denied",
+            &ip,
+            ua.as_deref(),
+            json!({"reason": "unsigned_artifact"}),
+        )
+        .await;
+        return Err(ApiError::not_found("artifact not found"));
+    }
     let path = state.cas.artifact_path(&key);
     let data = match tokio::fs::read(&path).await {
         Ok(d) => d,

@@ -102,6 +102,7 @@ in `.env.example` / deployment units, not in code defaults.
 | `OATMEAL_ARTIFACT_SIGNING_ENABLED` | `false` | Enable detached Ed25519 signature (`manifest.sig`) over artifact `manifest.json`. |
 | `OATMEAL_ARTIFACT_SIGNING_KEY_FILE` | (empty) | Required when signing is enabled: 32-byte Ed25519 seed as 64 hex chars (file mode 0600). |
 | `OATMEAL_ARTIFACT_SIGNING_KEY_ID` | (empty) | Required when signing is enabled: key identifier included in signatures/capabilities. |
+| `OATMEAL_ARTIFACT_SIGNING_PUBLIC_KEY` | (empty) | Required when signing is enabled: 64-hex Ed25519 public key advertised by API capabilities (worker validates its private key matches). |
 | `OATMEAL_JOB_LOG_MAX_BYTES` | `1048576` | Max captured stdout/stderr bytes per stream per attempt retained in `job_attempts`. |
 | `OATMEAL_BLOB_RETENTION_DAYS` | `30` | Unreferenced blob retention/GC threshold. |
 | `OATMEAL_ARTIFACT_RETENTION_DAYS` | `90` | Artifact retention unless pinned/accessed (GC policy). |

@@ -47,21 +47,35 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     let metrics = metrics::Metrics::new(&cfg);
     let _exporter = metrics::spawn_exporter(Arc::new(cfg.clone()), pool.clone(), metrics.clone());
     audit::ensure_partitions(&pool, &cfg).await;
-    let signer = if cfg.artifact_signing_enabled {
-        Some(Arc::new(
-            signing::ArtifactSigner::load(
-                &cfg.artifact_signing_key_file,
-                &cfg.artifact_signing_key_id,
-            )
-            .map_err(|e| anyhow::anyhow!("artifact signing configuration: {e}"))?,
-        ))
+    let signing_info = if cfg.artifact_signing_enabled {
+        Some(signing::SigningInfo {
+            key_id: cfg.artifact_signing_key_id.clone(),
+            public_key: cfg.artifact_signing_public_key.to_ascii_lowercase(),
+        })
     } else {
         None
     };
-    if let Some(s) = &signer {
+    // Only the worker role loads the private signing key; the API role only needs the public key.
+    let signer = if cfg.artifact_signing_enabled && cfg.roles.worker {
+        let s = signing::ArtifactSigner::load(
+            &cfg.artifact_signing_key_file,
+            &cfg.artifact_signing_key_id,
+        )
+        .map_err(|e| anyhow::anyhow!("artifact signing configuration: {e}"))?;
+        if s.public_key_hex() != cfg.artifact_signing_public_key.to_ascii_lowercase() {
+            return Err(anyhow::anyhow!(
+                "artifact signing key file does not match OATMEAL_ARTIFACT_SIGNING_PUBLIC_KEY"
+            ));
+        }
+        Some(Arc::new(s))
+    } else {
+        None
+    };
+    if let Some(info) = &signing_info {
         tracing::info!(
-            key_id = s.key_id(),
-            public_key = %s.public_key_hex(),
+            key_id = info.key_id,
+            public_key = %info.public_key,
+            private_key_loaded = signer.is_some(),
             "artifact signing enabled"
         );
     }
@@ -70,7 +84,7 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
         pool.clone(),
         cas,
         metrics.clone(),
-        signer.clone(),
+        signing_info,
     )
     .await?;
 

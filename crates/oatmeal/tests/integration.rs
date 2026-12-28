@@ -1185,6 +1185,10 @@ async fn signed_artifacts_verify_and_tamper_fails() {
             key_path.to_str().unwrap(),
         ),
         ("OATMEAL_ARTIFACT_SIGNING_KEY_ID", "it-key-1"),
+        (
+            "OATMEAL_ARTIFACT_SIGNING_PUBLIC_KEY",
+            "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+        ),
     ])
     .await;
     let client = reqwest::Client::new();
@@ -1343,6 +1347,31 @@ async fn signed_artifacts_verify_and_tamper_fails() {
         .as_deref()
         .unwrap_or_default()
         .contains("atl-aot-signature/1"));
+    // A legacy unsigned artifact row must not be served while signing is enabled.
+    let unsigned_key = "ab".repeat(32);
+    let (rfp,): (String,) = sqlx::query_as("SELECT fingerprint FROM runtimes LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO artifacts (cache_key, runtime_fingerprint, manifest, manifest_sha256, bundle_sha256,
+                                bundle_size, bundle_storage_key, files, state)
+         VALUES ($1,$2,'{}'::jsonb,$3,$4,1,'x','[]'::jsonb,'committed')",
+    )
+    .bind(&unsigned_key)
+    .bind(&rfp)
+    .bind("00".repeat(32))
+    .bind("11".repeat(32))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unsigned_get = client
+        .get(format!("{base}/v1/artifacts/{unsigned_key}"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsigned_get.status(), 404);
     pool.close().await;
     cleanup_database(&server).await;
 }

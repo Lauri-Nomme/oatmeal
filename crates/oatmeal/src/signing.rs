@@ -16,6 +16,12 @@ pub struct SignatureEnvelope {
     pub signature: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningInfo {
+    pub key_id: String,
+    pub public_key: String,
+}
+
 #[derive(Clone)]
 pub struct ArtifactSigner {
     key: SigningKey,

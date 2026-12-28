@@ -780,12 +780,14 @@ fn read_regular_output(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn dir_usage_bytes(root: &Path) -> u64 {
+fn dir_usage_bytes(root: &Path, sandbox_pid: i32) -> u64 {
     let mut total = 0u64;
+    let mut seen_inodes: std::collections::BTreeSet<(u64, u64)> = std::collections::BTreeSet::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
+            // Unreadable directory could hide quota usage; treat as over quota.
+            return u64::MAX;
         };
         for entry in rd.flatten() {
             let Ok(md) = std::fs::symlink_metadata(entry.path()) else {
@@ -794,7 +796,28 @@ fn dir_usage_bytes(root: &Path) -> u64 {
             if md.file_type().is_dir() {
                 stack.push(entry.path());
             } else if md.file_type().is_file() {
+                seen_inodes.insert((md.dev(), md.ino()));
                 total = total.saturating_add(md.len());
+            }
+        }
+    }
+    // Include unlinked files still held open by sandbox processes.
+    let root_str = root.to_string_lossy();
+    for pid in proc_tree(sandbox_pid) {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let target_s = target.to_string_lossy();
+            if target_s.starts_with(root_str.as_ref()) && target_s.ends_with(" (deleted)") {
+                if let Ok(md) = std::fs::metadata(fd.path()) {
+                    if seen_inodes.insert((md.dev(), md.ino())) {
+                        total = total.saturating_add(md.len());
+                    }
+                }
             }
         }
     }
@@ -1018,7 +1041,7 @@ async fn run_compile(
                 max_user_ticks = max_user_ticks.max(u);
                 max_sys_ticks = max_sys_ticks.max(st);
                 max_rss_sampled_kb = max_rss_sampled_kb.max(rss);
-                if disk_limit_bytes > 0 && dir_usage_bytes(workdir) > disk_limit_bytes {
+                if disk_limit_bytes > 0 && dir_usage_bytes(workdir, pid) > disk_limit_bytes {
                     kill_process_tree(pid);
                     forced_failure = Some(CompileFailure::new(
                         "disk_quota_exceeded",
@@ -1085,11 +1108,22 @@ async fn run_compile(
             diag,
         );
     }
-    if let Err(e) = validate_output_metadata(&oat_host, cfg.artifact_max_bytes) {
-        return (Err(e), diag);
-    }
-    if let Err(e) = validate_output_metadata(&vdex_host, cfg.artifact_max_bytes) {
-        return (Err(e), diag);
+    let oat_size = match validate_output_metadata(&oat_host, cfg.artifact_max_bytes) {
+        Ok(sz) => sz,
+        Err(e) => return (Err(e), diag),
+    };
+    let vdex_size = match validate_output_metadata(&vdex_host, cfg.artifact_max_bytes) {
+        Ok(sz) => sz,
+        Err(e) => return (Err(e), diag),
+    };
+    if oat_size.saturating_add(vdex_size) > cfg.artifact_max_bytes {
+        return (
+            Err(CompileFailure::new(
+                "output_too_large",
+                "combined dex2oat outputs exceed configured artifact limit",
+            )),
+            diag,
+        );
     }
     (Ok((vdex_host, oat_host, String::new())), diag)
 }
