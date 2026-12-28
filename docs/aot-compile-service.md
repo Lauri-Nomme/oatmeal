@@ -276,6 +276,8 @@ curl -sS -X POST https://host/aot/v1/admin/runtimes/ipk \
 
 ### Health/readiness and metadata
 
+- `GET /` — public landing page with the pixel-art oatmeal logo and service version.
+- `GET /assets/logo.png` / `GET /assets/logo.svg` — public logo assets (embedded in the API binary).
 - `GET /health/live` — process/event loop alive; no DB dependency; `200`.
 - `GET /health/ready` — checks DB (`SELECT 1` within timeout), migration version, CAS
   read/write probe, runtime catalog non-empty/loaded, metrics sink state (does not fail if collectd

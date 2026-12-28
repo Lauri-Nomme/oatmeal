@@ -32,6 +32,9 @@ use crate::error::ApiError;
 use crate::runtime_install::{self, InstallError};
 use crate::state::AppState;
 
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
+const LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo.svg");
+
 #[derive(Debug, Clone)]
 pub struct RequestId(pub String);
 
@@ -209,6 +212,89 @@ async fn audit_pool(
             Ok(())
         }
     }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn asset_response(
+    body: &'static [u8],
+    content_type: &'static str,
+    cache: &'static str,
+) -> Response {
+    let mut resp = body.into_response();
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
+    resp
+}
+
+pub async fn root_page(State(state): State<Arc<AppState>>) -> Response {
+    let base = html_escape(state.cfg.public_base_path.trim_end_matches('/'));
+    let version = html_escape(crate::VERSION);
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oatmeal — ART AOT compile service</title>
+<link rel="icon" type="image/png" href="{base}/assets/logo.png">
+<style>
+  :root {{ color-scheme: light; }}
+  body {{
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: #fff7e6; color: #33261f;
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  }}
+  main {{
+    text-align: center; padding: 2rem 1.5rem;
+  }}
+  .logo {{
+    image-rendering: pixelated; width: 192px; height: 192px;
+    filter: drop-shadow(0 6px 0 rgba(51, 38, 31, 0.12));
+  }}
+  h1 {{ margin: 0.5rem 0 0.25rem; font-size: 2.2rem; letter-spacing: 0.04em; }}
+  .tagline {{ margin: 0 0 1.25rem; color: #6b5142; }}
+  .links {{ margin: 0 0 1.25rem; }}
+  a {{ color: #2e6888; text-decoration-thickness: 2px; text-underline-offset: 3px; }}
+  .version {{ margin: 0; font-size: 0.78rem; color: #9a7d65; }}
+</style>
+</head>
+<body>
+<main>
+  <img class="logo" src="{base}/assets/logo.png" alt="Pixel-art bowl of oat porridge with steam" width="192" height="192">
+  <h1>oatmeal</h1>
+  <p class="tagline">ART AOT compile service for ATL WebOS</p>
+  <p class="links"><a href="{base}/health/live">health</a> · <a href="https://github.com/Lauri-Nomme/oatmeal">source</a></p>
+  <p class="version">version {version}</p>
+</main>
+</body>
+</html>
+"#
+    );
+    let mut resp = html.into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+pub async fn logo_png() -> Response {
+    asset_response(LOGO_PNG, "image/png", "public, max-age=86400")
+}
+
+pub async fn logo_svg() -> Response {
+    asset_response(LOGO_SVG, "image/svg+xml", "public, max-age=86400")
 }
 
 pub async fn health_live() -> impl IntoResponse {
@@ -1724,6 +1810,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health/ready", get(health_ready));
     if state.cfg.roles.api {
         router = router
+            .route("/", get(root_page))
+            .route("/assets/logo.png", get(logo_png))
+            .route("/assets/logo.svg", get(logo_svg))
             .route("/v1/capabilities", get(capabilities))
             .route(
                 "/v1/blobs/{sha256}",

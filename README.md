@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Pixel-art bowl of oat porridge with steam" width="192" height="192">
+</p>
+
 # oatmeal
 
 **oatmeal** — a little kitchen that bakes **OAT** files for ATL WebOS TV apps.

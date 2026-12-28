@@ -1683,3 +1683,57 @@ async fn runtime_discovery_loads_and_disables_specs_from_filesystem() {
     );
     cleanup_database(&server).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landing_page_and_logo_are_public() {
+    if !runtime_available() {
+        eprintln!("skipping: local ARM runtime/qemu/bwrap/APK fixture not available");
+        return;
+    }
+    let server = start_server().await;
+    let client = reqwest::Client::new();
+    let base = server.base.clone();
+
+    let page = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(page
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let html = page.text().await.unwrap();
+    assert!(html.contains("/aot/assets/logo.png"));
+    assert!(html.contains("oatmeal"));
+
+    let png = client
+        .get(format!("{base}/assets/logo.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(png.status(), 200);
+    assert_eq!(
+        png.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/png"
+    );
+    let bytes = png.bytes().await.unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(bytes.len(), 2789);
+
+    let svg = client
+        .get(format!("{base}/assets/logo.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg.status(), 200);
+    assert_eq!(
+        svg.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/svg+xml"
+    );
+    let svg_text = svg.text().await.unwrap();
+    assert!(svg_text.contains("<svg"));
+    assert!(svg_text.contains("#f5e2b3"));
+
+    cleanup_database(&server).await;
+}
