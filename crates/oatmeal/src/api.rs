@@ -29,6 +29,7 @@ use crate::audit::{write_audit, AuditEntry};
 use crate::cas::Cas;
 use crate::db;
 use crate::error::ApiError;
+use crate::runtime_install::{self, InstallError};
 use crate::state::AppState;
 
 #[derive(Debug, Clone)]
@@ -1485,6 +1486,238 @@ pub async fn job_attempts_get(
     Ok(Json(json!({"job_id": id, "attempts": attempts})))
 }
 
+pub async fn runtime_ipk_install(
+    State(state): State<Arc<AppState>>,
+    Extension(RequestId(req_id)): Extension<RequestId>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let headers_snapshot = req.headers().clone();
+    let ip = client_ip(&state, peer, &headers_snapshot);
+    let ua = user_agent(&headers_snapshot);
+    let actor = actor_ctx(&state, &headers_snapshot, &req_id, &ip, ua.as_deref()).await?;
+    if !actor.admin {
+        let _ = audit_pool(
+            &state,
+            &req_id,
+            &actor.name,
+            "runtime.install",
+            "runtime",
+            None,
+            "denied",
+            &ip,
+            ua.as_deref(),
+            json!({"reason": "admin_required"}),
+        )
+        .await;
+        return Err(ApiError::forbidden("admin token required"));
+    }
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
+    let content_length = match headers.get(CONTENT_LENGTH) {
+        Some(v) => {
+            let s = v
+                .to_str()
+                .map_err(|_| ApiError::bad_request("invalid Content-Length"))?;
+            Some(
+                s.parse::<u64>()
+                    .map_err(|_| ApiError::bad_request("invalid Content-Length"))?,
+            )
+        }
+        None => None,
+    };
+    let max = state.cfg.runtime_ipk_max_bytes;
+    if let Some(len) = content_length {
+        if len > max {
+            let _ = audit_pool(
+                &state,
+                &req_id,
+                &actor.name,
+                "runtime.install",
+                "runtime",
+                None,
+                "error",
+                &ip,
+                ua.as_deref(),
+                json!({"reason": "too_large", "size": len}),
+            )
+            .await;
+            return Err(ApiError::too_large(format!(
+                "runtime IPK exceeds max {max}"
+            )));
+        }
+    }
+    let _permit = match state.upload_slots.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = audit_pool(
+                &state,
+                &req_id,
+                &actor.name,
+                "runtime.install",
+                "runtime",
+                None,
+                "error",
+                &ip,
+                ua.as_deref(),
+                json!({"reason": "too_many_uploads"}),
+            )
+            .await;
+            return Err(ApiError::too_many(
+                state.cfg.retry_after_seconds,
+                "too many concurrent uploads",
+            ));
+        }
+    };
+
+    let staging_dir = state.cfg.runtime_store_dir.join("staging");
+    tokio::fs::create_dir_all(&staging_dir)
+        .await
+        .map_err(|e| ApiError::internal(format!("create runtime staging dir: {e}")))?;
+    let upload_path = staging_dir.join(format!("upload-{}.ipk", Uuid::now_v7().simple()));
+    let mut file = tokio::fs::File::create(&upload_path)
+        .await
+        .map_err(|e| ApiError::internal(format!("create runtime upload file: {e}")))?;
+    let mut total: u64 = 0;
+    let mut stream = body.into_data_stream();
+    let read_result: Result<(), ApiError> = async {
+        while let Some(chunk) = stream.next().await {
+            let bytes =
+                chunk.map_err(|e| ApiError::bad_request(format!("body read error: {e}")))?;
+            total += bytes.len() as u64;
+            if total > max {
+                return Err(ApiError::too_large(format!(
+                    "runtime IPK exceeds max {max}"
+                )));
+            }
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| ApiError::internal(format!("write runtime upload: {e}")))?;
+        }
+        file.sync_all()
+            .await
+            .map_err(|e| ApiError::internal(format!("sync runtime upload: {e}")))?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = read_result {
+        let _ = tokio::fs::remove_file(&upload_path).await;
+        let _ = audit_pool(
+            &state,
+            &req_id,
+            &actor.name,
+            "runtime.install",
+            "runtime",
+            None,
+            "error",
+            &ip,
+            ua.as_deref(),
+            json!({"reason": e.code, "bytes": total}),
+        )
+        .await;
+        return Err(e);
+    }
+    if let Some(cl) = content_length {
+        if total != cl {
+            let _ = tokio::fs::remove_file(&upload_path).await;
+            let _ = audit_pool(
+                &state,
+                &req_id,
+                &actor.name,
+                "runtime.install",
+                "runtime",
+                None,
+                "error",
+                &ip,
+                ua.as_deref(),
+                json!({"reason": "length_mismatch", "bytes": total}),
+            )
+            .await;
+            return Err(ApiError::bad_request(
+                "body size does not match Content-Length",
+            ));
+        }
+    }
+
+    let result = runtime_install::install_ipk_file(&state.pool, &state.cfg, &upload_path).await;
+    let _ = tokio::fs::remove_file(&upload_path).await;
+    match result {
+        Ok(installed) => {
+            if installed.created {
+                state.metrics.inc("runtime.installs");
+            } else {
+                state.metrics.inc("runtime.install_duplicates");
+            }
+            let rt = &installed.runtime;
+            audit_pool(
+                &state,
+                &req_id,
+                &actor.name,
+                "runtime.install",
+                "runtime",
+                Some(&rt.fingerprint),
+                "ok",
+                &ip,
+                ua.as_deref(),
+                json!({
+                    "image": rt.image,
+                    "prep_stamp": rt.prep_stamp,
+                    "created": installed.created,
+                    "ipk_bytes": total,
+                }),
+            )
+            .await?;
+            let status = if installed.created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let body = json!({
+                "status": if installed.created { "added" } else { "already_supported" },
+                "runtime": {
+                    "fingerprint": format!("sha256:{}", rt.fingerprint),
+                    "image": rt.image,
+                    "abi": rt.abi,
+                    "instruction_set": rt.instruction_set,
+                    "instruction_features": rt.instruction_features,
+                    "prep_stamp": rt.prep_stamp,
+                    "filters": rt.filters,
+                    "class_loader_context": rt.class_loader_context,
+                }
+            });
+            Ok((status, Json(body)).into_response())
+        }
+        Err(e) => {
+            let (err, reason) = match e {
+                InstallError::Invalid(msg) => (
+                    ApiError::unprocessable("invalid_runtime_ipk", msg),
+                    "invalid_runtime_ipk",
+                ),
+                InstallError::TooLarge(msg) => (ApiError::too_large(msg), "too_large"),
+                InstallError::Internal(e) => {
+                    tracing::error!(error = %e, request_id = %req_id, "runtime install failed");
+                    (ApiError::internal("runtime install failed"), "internal")
+                }
+            };
+            state.metrics.inc("runtime.install_failures");
+            let _ = audit_pool(
+                &state,
+                &req_id,
+                &actor.name,
+                "runtime.install",
+                "runtime",
+                None,
+                "error",
+                &ip,
+                ua.as_deref(),
+                json!({"reason": reason, "ipk_bytes": total}),
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/health/live", get(health_live))
@@ -1500,6 +1733,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route("/v1/jobs/{id}", get(job_get).delete(job_delete))
             .route("/v1/jobs/{id}/attempts", get(job_attempts_get))
             .route("/v1/artifacts/{key}", get(artifact_get))
+            .route(
+                "/v1/admin/runtimes/ipk",
+                axum::routing::post(runtime_ipk_install),
+            )
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 request_context,

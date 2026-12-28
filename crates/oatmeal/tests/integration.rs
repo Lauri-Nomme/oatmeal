@@ -215,6 +215,10 @@ async fn start_server_with(extra: &[(&str, &str)]) -> Server {
             "OATMEAL_RUNTIMES_DIR",
             root.join("runtimes").to_string_lossy().to_string(),
         ),
+        (
+            "OATMEAL_RUNTIME_STORE_DIR",
+            root.join("runtime-store").to_string_lossy().to_string(),
+        ),
         ("OATMEAL_QEMU_ARM", qemu_arm.clone()),
         ("OATMEAL_SANDBOX_MODE", "bwrap".to_string()),
         ("OATMEAL_SANDBOX_BWRAP_BIN", "/usr/bin/bwrap".to_string()),
@@ -1373,5 +1377,309 @@ async fn signed_artifacts_verify_and_tamper_fails() {
         .unwrap();
     assert_eq!(unsigned_get.status(), 404);
     pool.close().await;
+    cleanup_database(&server).await;
+}
+
+fn write_synthetic_runtime_files(root: &Path) {
+    let files: &[(&str, &[u8])] = &[
+        ("bin/dex2oat-nr", b"#!/bin/sh\nexit 0\n"),
+        ("bin/.elf/dex2oat", b"\x7fELFdex2oat-test"),
+        ("lib/java/dex/art/oat/arm/boot.art", b"boot-art-test"),
+        ("lib/java/dex/art/oat/arm/boot.oat", b"boot-oat-test"),
+        (
+            "lib/java/dex/android_translation_layer/api-impl.jar",
+            b"api-impl",
+        ),
+        ("lib/java/dex/android_translation_layer/ghax.jar", b"ghax"),
+        ("lib/java/dex/android_translation_layer/gstub.jar", b"gstub"),
+        ("sys/lib/ld-linux.so.3", b"\x7fELFarm-loader"),
+    ];
+    for (rel, data) in files {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+}
+
+fn synthetic_runtime_spec(image: &str, root: &Path) -> Value {
+    json!({
+        "image": image,
+        "abi": "armeabi-v7a",
+        "instruction_set": "arm",
+        "instruction_features": "-div,-atomic_ldrd_strd,-armv8a",
+        "root": root.to_string_lossy(),
+        "boot_art_rel": "lib/java/dex/art/oat/arm/boot.art",
+        "boot_oat_rel": "lib/java/dex/art/oat/arm/boot.oat",
+        "dex2oat_rel": "bin/dex2oat-nr",
+        "runtime_jars": [
+            {"name": "api-impl.jar", "path": "lib/java/dex/android_translation_layer/api-impl.jar"},
+            {"name": "ghax.jar", "path": "lib/java/dex/android_translation_layer/ghax.jar"},
+            {"name": "gstub.jar", "path": "lib/java/dex/android_translation_layer/gstub.jar"}
+        ],
+        "filters": ["verify", "speed-profile"],
+        "class_loader_context": "PCL[ghax.jar];PCL[api-impl.jar]"
+    })
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(data.len() as u64);
+        header.set_mode(
+            if name.ends_with("ld-linux.so.3") || name.contains("/bin/") {
+                0o755
+            } else {
+                0o644
+            },
+        );
+        header.set_cksum();
+        builder.append_data(&mut header, name, *data).unwrap();
+    }
+    gzip_bytes(&builder.into_inner().unwrap())
+}
+
+fn synthetic_runtime_ipk(image: &str) -> Vec<u8> {
+    let control = tar_gz(&[(
+        "control",
+        b"Package: io.github.sarahahzub.webosatl\nVersion: 0.2.261\n",
+    )]);
+    let prefix = "usr/palm/applications/io.github.sarahahzub.webosatl/rt";
+    let image_file = format!("{image}\n");
+    let paths = [
+        (format!("{prefix}/IMAGE"), image_file.as_bytes()),
+        (
+            format!("{prefix}/atl/sys/lib/ld-linux.so.3"),
+            b"\x7fELFarm-loader".as_slice(),
+        ),
+        (
+            format!("{prefix}/atl/bin/dex2oat-nr"),
+            b"#!/bin/sh\nexit 0\n".as_slice(),
+        ),
+        (
+            format!("{prefix}/atl/bin/.elf/dex2oat"),
+            b"\x7fELFdex2oat-test".as_slice(),
+        ),
+        (
+            format!("{prefix}/atl/lib/java/dex/art/oat/arm/boot.art"),
+            b"boot-art-test".as_slice(),
+        ),
+        (
+            format!("{prefix}/atl/lib/java/dex/art/oat/arm/boot.oat"),
+            b"boot-oat-test".as_slice(),
+        ),
+        (
+            format!("{prefix}/atl/lib/java/dex/android_translation_layer/api-impl.jar"),
+            b"api-impl".as_slice(),
+        ),
+        (
+            format!("{prefix}/atl/lib/java/dex/android_translation_layer/ghax.jar"),
+            b"ghax".as_slice(),
+        ),
+        (
+            format!("{prefix}/atl/lib/java/dex/android_translation_layer/gstub.jar"),
+            b"gstub".as_slice(),
+        ),
+    ];
+    let refs: Vec<(&str, &[u8])> = paths.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+    let data = tar_gz(&refs);
+    let mut out = b"!<arch>\n".to_vec();
+    for (name, bytes) in [
+        ("debian-binary", b"2.0\n".as_slice()),
+        ("control.tar.gz", control.as_slice()),
+        ("data.tar.gz", data.as_slice()),
+    ] {
+        let header = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            format!("{name}/"),
+            0,
+            0,
+            0,
+            100644,
+            bytes.len()
+        );
+        assert_eq!(header.len(), 60);
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(bytes);
+        if bytes.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+async fn capability_images(client: &reqwest::Client, base: &str) -> Vec<String> {
+    let caps: Value = client
+        .get(format!("{base}/v1/capabilities"))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    caps["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["image"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_admin_ipk_install() {
+    if !runtime_available() {
+        eprintln!("skipping: local ARM runtime/qemu/bwrap/APK fixture not available");
+        return;
+    }
+    let server = start_server().await;
+    let client = reqwest::Client::new();
+    let base = server.base.clone();
+    let ipk = synthetic_runtime_ipk("atl32-admin-test.sqfs");
+
+    let unauth = client
+        .post(format!("{base}/v1/admin/runtimes/ipk"))
+        .body(ipk.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    let non_admin = client
+        .post(format!("{base}/v1/admin/runtimes/ipk"))
+        .bearer_auth(TEST_TOKEN)
+        .body(ipk.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_admin.status(), 403);
+
+    let bad = client
+        .post(format!("{base}/v1/admin/runtimes/ipk"))
+        .bearer_auth(ADMIN_TOKEN)
+        .body(b"not an ipk".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 422);
+    let bad_json: Value = bad.json().await.unwrap();
+    assert_eq!(bad_json["code"], "invalid_runtime_ipk");
+
+    let created = client
+        .post(format!("{base}/v1/admin/runtimes/ipk"))
+        .bearer_auth(ADMIN_TOKEN)
+        .header("content-type", "application/octet-stream")
+        .body(ipk.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let created_json: Value = created.json().await.unwrap();
+    assert_eq!(created_json["status"], "added");
+    assert_eq!(created_json["runtime"]["image"], "atl32-admin-test.sqfs");
+    let fp = created_json["runtime"]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(fp.starts_with("sha256:"));
+    assert_eq!(
+        created_json["runtime"]["prep_stamp"],
+        "atl32-admin-test.sqfs 13 13"
+    );
+
+    let images = capability_images(&client, &base).await;
+    assert!(images.iter().any(|i| i == "atl32-admin-test.sqfs"));
+    assert!(images.len() >= 2);
+
+    let again = client
+        .post(format!("{base}/v1/admin/runtimes/ipk"))
+        .bearer_auth(ADMIN_TOKEN)
+        .body(ipk)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 200);
+    let again_json: Value = again.json().await.unwrap();
+    assert_eq!(again_json["status"], "already_supported");
+    assert_eq!(again_json["runtime"]["fingerprint"], fp);
+
+    let db_url = server
+        .admin_url
+        .replace("/postgres", &format!("/{}", server.db_name));
+    let pool = PgPool::connect(&db_url).await.unwrap();
+    let (ok_count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM audit_log WHERE action='runtime.install' AND actor='admin' AND outcome='ok'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(ok_count >= 1);
+    let (denied_count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM audit_log WHERE action='runtime.install' AND actor='tester' AND outcome='denied'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(denied_count >= 1);
+    pool.close().await;
+
+    cleanup_database(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_discovery_loads_and_disables_specs_from_filesystem() {
+    if !runtime_available() {
+        eprintln!("skipping: local ARM runtime/qemu/bwrap/APK fixture not available");
+        return;
+    }
+    let server = start_server_with(&[("OATMEAL_RUNTIME_DISCOVERY_INTERVAL_SECONDS", "1")]).await;
+    let client = reqwest::Client::new();
+    let base = server.base.clone();
+    let root = server._tmp.path();
+    let extra_root = root.join("extra-runtime");
+    std::fs::create_dir_all(extra_root.parent().unwrap()).unwrap();
+    write_synthetic_runtime_files(&extra_root);
+    let spec = synthetic_runtime_spec("atl32-extra-test.sqfs", &extra_root);
+    let spec_path = root.join("runtime-store/runtime-extra.json");
+    std::fs::create_dir_all(spec_path.parent().unwrap()).unwrap();
+    std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+
+    let mut seen = false;
+    for _ in 0..60 {
+        if capability_images(&client, &base)
+            .await
+            .iter()
+            .any(|i| i == "atl32-extra-test.sqfs")
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(seen, "periodic discovery did not activate runtime spec");
+
+    std::fs::remove_file(&spec_path).unwrap();
+    let mut gone = false;
+    for _ in 0..60 {
+        if !capability_images(&client, &base)
+            .await
+            .iter()
+            .any(|i| i == "atl32-extra-test.sqfs")
+        {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        gone,
+        "periodic discovery did not disable removed runtime spec"
+    );
     cleanup_database(&server).await;
 }

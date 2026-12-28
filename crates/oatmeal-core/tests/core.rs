@@ -66,6 +66,23 @@ fn config_rejects_missing_and_unknown_and_invalid() {
         Config::from_map(m),
         Err(ConfigError::Invalid { .. })
     ));
+
+    let mut m = env_map();
+    m.insert(
+        "OATMEAL_RUNTIME_DISCOVERY_INTERVAL_SECONDS".into(),
+        "0".into(),
+    );
+    assert!(matches!(
+        Config::from_map(m),
+        Err(ConfigError::Invalid { .. })
+    ));
+
+    let mut m = env_map();
+    m.insert("OATMEAL_RUNTIME_STORE_DIR".into(), "".into());
+    assert!(matches!(
+        Config::from_map(m),
+        Err(ConfigError::Invalid { .. })
+    ));
 }
 
 fn sample_profile_text() -> String {

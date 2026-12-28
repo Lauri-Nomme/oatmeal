@@ -8,6 +8,7 @@ mod gc;
 mod logging;
 mod metrics;
 mod runtime;
+mod runtime_install;
 mod signing;
 mod state;
 mod worker;
@@ -89,6 +90,7 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
     .await?;
 
     let cfg_arc = Arc::new(cfg.clone());
+    let discovery = runtime::spawn_discovery(cfg_arc.clone(), pool.clone());
     let workers = worker::spawn(pool.clone(), cfg_arc, state.cas.clone(), metrics, signer);
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -114,6 +116,7 @@ async fn serve(cfg: Config) -> anyhow::Result<()> {
 
     wait_for_shutdown().await;
     tracing::info!("shutdown requested");
+    discovery.abort();
     let _ = shutdown_tx.send(true);
     let _ = workers.shutdown.send(true);
 

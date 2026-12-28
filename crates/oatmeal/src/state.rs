@@ -57,9 +57,21 @@ impl AppState {
             }
         };
 
-        let catalog = runtime::load_catalog(&cfg.runtimes_dir).await?;
-        runtime::sync_catalog(&pool, &catalog).await?;
-        tracing::info!(count = catalog.len(), "runtime catalog loaded");
+        tokio::fs::create_dir_all(&cfg.runtime_store_dir)
+            .await
+            .with_context(|| {
+                format!(
+                    "create runtime store dir {}",
+                    cfg.runtime_store_dir.display()
+                )
+            })?;
+        let sync = runtime::refresh_catalog(&pool, &cfg).await?;
+        tracing::info!(
+            count = sync.active.len(),
+            added = ?sync.added,
+            disabled = ?sync.disabled,
+            "runtime catalog loaded"
+        );
 
         let upload_slots = Arc::new(Semaphore::new(cfg.max_concurrent_uploads));
         let trusted_proxies = TrustedProxies::parse(&cfg.trusted_proxy_cidrs)

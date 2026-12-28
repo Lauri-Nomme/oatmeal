@@ -125,7 +125,11 @@ in `.env.example` / deployment units, not in code defaults.
 | `OATMEAL_JOB_BACKOFF_BASE_SECONDS` | `5` | Retry backoff base. |
 | `OATMEAL_JOB_BACKOFF_MAX_SECONDS` | `300` | Retry backoff cap. |
 | `OATMEAL_WORK_DIR` | `/var/lib/oatmeal/work` | Per-job scratch root (fast local disk/tmpfs configured by env). |
-| `OATMEAL_RUNTIMES_DIR` | `/var/lib/oatmeal/runtimes` | Directory containing pinned runtime bundles/specs to sync into `runtimes` table. |
+| `OATMEAL_RUNTIMES_DIR` | `/var/lib/oatmeal/runtimes` | Static directory containing pinned runtime specs (`*.json`) to sync into the `runtimes` table. Often a read-only ConfigMap mount. |
+| `OATMEAL_RUNTIME_STORE_DIR` | `/var/lib/oatmeal/runtime-store` | Writable persistent directory for runtime specs and payloads installed through `POST /v1/admin/runtimes/ipk`; discovered alongside `OATMEAL_RUNTIMES_DIR`. |
+| `OATMEAL_RUNTIME_DISCOVERY_INTERVAL_SECONDS` | `30` | Periodic filesystem discovery interval for runtime specs in both directories; changes are synced to the `runtimes` table (removed specs disable their runtimes; old artifacts stay readable). |
+| `OATMEAL_RUNTIME_IPK_MAX_BYTES` | `536870912` | Max WebOS-ATL IPK upload accepted by the admin runtime install endpoint. |
+| `OATMEAL_RUNTIME_UNPACKED_MAX_BYTES` | `1073741824` | Max unpacked runtime payload bytes extracted from an admin-installed IPK. |
 | `OATMEAL_QEMU_ARM` | `/usr/bin/qemu-arm` | qemu-arm binary path for 32-bit armel runtime. |
 | `OATMEAL_DEX2OAT_TIMEOUT_SECONDS` | `600` | Child compile timeout (may be <= job timeout). |
 | `OATMEAL_SANDBOX_MODE` | `bwrap` | `bwrap`, `unshare`, or `none` (only for controlled tests; production must use namespace mode). |

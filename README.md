@@ -37,7 +37,9 @@ or missing variables fail startup). `GET /health/live` and `GET /health/ready` a
 configured bind address; the `/v1/...` API is mounted at the root and intended to be exposed under
 `OATMEAL_PUBLIC_BASE_PATH` (e.g. nginx `/aot/`). See [`docs/runtime-spec.md`](docs/runtime-spec.md)
 for the runtime catalog format and [`docs/aot-compile-service.md`](docs/aot-compile-service.md) for
-the API contract.
+the API contract. Runtime specs are discovered periodically from both `OATMEAL_RUNTIMES_DIR` and
+the writable `OATMEAL_RUNTIME_STORE_DIR`; admins can also install a WebOS-ATL IPK directly with
+`POST /v1/admin/runtimes/ipk`, and multiple runtimes can be active concurrently.
 
 ## Container image
 

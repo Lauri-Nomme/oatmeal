@@ -1211,6 +1211,7 @@ dependencies = [
  "subtle",
  "tar",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-util",
  "tracing",

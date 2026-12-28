@@ -147,6 +147,10 @@ pub struct Config {
     pub job_backoff_max_seconds: u64,
     pub work_dir: PathBuf,
     pub runtimes_dir: PathBuf,
+    pub runtime_store_dir: PathBuf,
+    pub runtime_discovery_interval_seconds: u64,
+    pub runtime_ipk_max_bytes: u64,
+    pub runtime_unpacked_max_bytes: u64,
     pub qemu_arm: PathBuf,
     pub dex2oat_timeout_seconds: u64,
     pub sandbox_mode: SandboxMode,
@@ -567,6 +571,19 @@ impl Config {
         )?;
         let work_dir = PathBuf::from(take(&mut m, "OATMEAL_WORK_DIR")?);
         let runtimes_dir = PathBuf::from(take(&mut m, "OATMEAL_RUNTIMES_DIR")?);
+        let runtime_store_dir = PathBuf::from(take(&mut m, "OATMEAL_RUNTIME_STORE_DIR")?);
+        let runtime_discovery_interval_seconds = parse_u64(
+            "OATMEAL_RUNTIME_DISCOVERY_INTERVAL_SECONDS",
+            &take(&mut m, "OATMEAL_RUNTIME_DISCOVERY_INTERVAL_SECONDS")?,
+        )?;
+        let runtime_ipk_max_bytes = parse_u64(
+            "OATMEAL_RUNTIME_IPK_MAX_BYTES",
+            &take(&mut m, "OATMEAL_RUNTIME_IPK_MAX_BYTES")?,
+        )?;
+        let runtime_unpacked_max_bytes = parse_u64(
+            "OATMEAL_RUNTIME_UNPACKED_MAX_BYTES",
+            &take(&mut m, "OATMEAL_RUNTIME_UNPACKED_MAX_BYTES")?,
+        )?;
         let qemu_arm = PathBuf::from(take(&mut m, "OATMEAL_QEMU_ARM")?);
         let dex2oat_timeout_seconds = parse_u64(
             "OATMEAL_DEX2OAT_TIMEOUT_SECONDS",
@@ -843,10 +860,20 @@ impl Config {
         if gc_interval_seconds == 0
             || worker_poll_interval_ms == 0
             || worker_reaper_interval_seconds == 0
+            || runtime_discovery_interval_seconds == 0
         {
             return Err(ConfigError::Invalid {
                 key: "intervals".into(),
                 reason: "intervals must be > 0".into(),
+            });
+        }
+        if runtime_ipk_max_bytes == 0
+            || runtime_unpacked_max_bytes == 0
+            || runtime_store_dir.as_os_str().is_empty()
+        {
+            return Err(ConfigError::Invalid {
+                key: "OATMEAL_RUNTIME_*".into(),
+                reason: "runtime store and limits must be set".into(),
             });
         }
         if artifact_signing_enabled
@@ -957,6 +984,10 @@ impl Config {
             job_backoff_max_seconds,
             work_dir,
             runtimes_dir,
+            runtime_store_dir,
+            runtime_discovery_interval_seconds,
+            runtime_ipk_max_bytes,
+            runtime_unpacked_max_bytes,
             qemu_arm,
             dex2oat_timeout_seconds,
             sandbox_mode,

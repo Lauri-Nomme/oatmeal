@@ -1,8 +1,22 @@
 # Runtime catalog specs
 
-`OATMEAL_RUNTIMES_DIR` contains one `*.json` file per pinned TV runtime. The daemon derives hashes,
-`prep_stamp` and the runtime fingerprint by reading the actual runtime files; specs are trusted
-server-side configuration (not uploaded by clients).
+The daemon loads one `*.json` file per runtime from two filesystem locations:
+
+- `OATMEAL_RUNTIMES_DIR`: static, operator-managed specs (often a read-only ConfigMap mount).
+- `OATMEAL_RUNTIME_STORE_DIR`: writable persistent store used by the admin runtime installer
+  (`POST /v1/admin/runtimes/ipk`). Installed payloads live under `payload/` and generated specs
+  are written atomically to the store root.
+
+Both directories are scanned at startup and periodically every
+`OATMEAL_RUNTIME_DISCOVERY_INTERVAL_SECONDS`; adding, replacing, or removing a spec takes effect
+without a restart. Specs removed from both directories mark their runtime rows `disabled` (new
+compiles are rejected; existing artifacts remain readable). Specs with the same runtime fingerprint
+are de-duplicated.
+
+The daemon derives hashes, `prep_stamp` and the runtime fingerprint by reading the actual runtime
+files; specs are trusted server-side configuration (not uploaded by clients). Relative paths in a
+spec are resolved against the spec directory, while absolute `root` paths let the static and
+installed payloads live in different persistent directories.
 
 Example (paths relative to `OATMEAL_RUNTIMES_DIR` or absolute):
 

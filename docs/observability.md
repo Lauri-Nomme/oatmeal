@@ -56,7 +56,7 @@ lines provide immediate/streaming visibility and correlation via `request_id`.
 | `job.claim` / `job.start` | worker lease | worker id, attempt (optional: claim metrics; audit claim/start for job lifecycle completeness). |
 | `job.succeed` / `job.fail` / `job.retry` / `job.cancel` | state transition | job id, attempts, outcome, error code, duration, artifact key. |
 | `artifact.get` | artifact download (including 304?) | cache key, bundle sha, actor, request id, bytes if sent. |
-| `runtime.refresh` / `config.reload` / `gc.run` | admin/system | runtime fingerprints added/disabled, GC counts, actor/system. |
+| `runtime.refresh` / `runtime.install` / `config.reload` / `gc.run` | admin/system | runtime fingerprints added/disabled; admin IPK install details (image, prep_stamp, created, bytes); GC counts, actor/system. |
 | `admin.*` | any configured admin endpoint | actor, target, outcome. |
 
 - Mutations insert their audit row in the **same transaction** as the state change (blob commit,

@@ -1,30 +1,81 @@
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use oatmeal_core::cache_key::{compute_runtime_fingerprint, sha256_hex, RuntimeJar, RuntimeRecord};
-use serde::Deserialize;
+use oatmeal_core::config::Config;
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeSpec {
-    image: String,
-    abi: String,
-    instruction_set: String,
-    instruction_features: String,
-    root: String,
-    boot_art_rel: String,
-    boot_oat_rel: String,
-    dex2oat_rel: String,
-    runtime_jars: Vec<RuntimeJarSpec>,
-    filters: Vec<String>,
-    class_loader_context: String,
+pub struct RuntimeSpec {
+    pub image: String,
+    pub abi: String,
+    pub instruction_set: String,
+    pub instruction_features: String,
+    pub root: String,
+    pub boot_art_rel: String,
+    pub boot_oat_rel: String,
+    pub dex2oat_rel: String,
+    pub runtime_jars: Vec<RuntimeJarSpec>,
+    pub filters: Vec<String>,
+    pub class_loader_context: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeJarSpec {
-    name: String,
-    path: String,
+pub struct RuntimeJarSpec {
+    pub name: String,
+    pub path: String,
+}
+
+impl RuntimeSpec {
+    /// The fixed WebOS-ATL armel runtime contract, with a caller-chosen image name and root.
+    pub fn for_atl(image: impl Into<String>, root: impl Into<String>) -> Self {
+        Self {
+            image: image.into(),
+            abi: "armeabi-v7a".into(),
+            instruction_set: "arm".into(),
+            instruction_features: "-div,-atomic_ldrd_strd,-armv8a".into(),
+            root: root.into(),
+            boot_art_rel: "lib/java/dex/art/oat/arm/boot.art".into(),
+            boot_oat_rel: "lib/java/dex/art/oat/arm/boot.oat".into(),
+            dex2oat_rel: "bin/dex2oat-nr".into(),
+            runtime_jars: vec![
+                RuntimeJarSpec {
+                    name: "api-impl.jar".into(),
+                    path: "lib/java/dex/android_translation_layer/api-impl.jar".into(),
+                },
+                RuntimeJarSpec {
+                    name: "ghax.jar".into(),
+                    path: "lib/java/dex/android_translation_layer/ghax.jar".into(),
+                },
+                RuntimeJarSpec {
+                    name: "gstub.jar".into(),
+                    path: "lib/java/dex/android_translation_layer/gstub.jar".into(),
+                },
+            ],
+            filters: vec!["verify".into(), "speed-profile".into()],
+            class_loader_context: "PCL[ghax.jar];PCL[api-impl.jar]".into(),
+        }
+    }
+}
+
+fn safe_relative_path(rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    let p = Path::new(rel);
+    !p.is_absolute()
+        && !p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
 }
 
 async fn file_sha_size(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -34,12 +85,25 @@ async fn file_sha_size(path: &Path) -> anyhow::Result<(String, u64)> {
     Ok((sha256_hex(&bytes), bytes.len() as u64))
 }
 
-async fn load_one(path: &Path, base: &Path) -> anyhow::Result<RuntimeRecord> {
+pub async fn load_one(path: &Path, base: &Path) -> anyhow::Result<RuntimeRecord> {
     let data = tokio::fs::read_to_string(path)
         .await
         .with_context(|| format!("read runtime spec {}", path.display()))?;
     let spec: RuntimeSpec = serde_json::from_str(&data)
         .with_context(|| format!("parse runtime spec {}", path.display()))?;
+    if !safe_relative_path(&spec.boot_art_rel)
+        || !safe_relative_path(&spec.boot_oat_rel)
+        || !safe_relative_path(&spec.dex2oat_rel)
+        || spec
+            .runtime_jars
+            .iter()
+            .any(|j| !safe_relative_path(&j.path))
+    {
+        return Err(anyhow!(
+            "runtime spec {} contains an invalid relative path",
+            path.display()
+        ));
+    }
     let root = if Path::new(&spec.root).is_absolute() {
         PathBuf::from(&spec.root)
     } else {
@@ -93,12 +157,20 @@ async fn load_one(path: &Path, base: &Path) -> anyhow::Result<RuntimeRecord> {
     Ok(rec)
 }
 
-/// Loads all `*.json` runtime specs from the configured runtimes directory.
-pub async fn load_catalog(dir: &Path) -> anyhow::Result<Vec<RuntimeRecord>> {
-    let mut out = Vec::new();
-    let mut rd = tokio::fs::read_dir(dir)
-        .await
-        .with_context(|| format!("read runtimes dir {}", dir.display()))?;
+async fn scan_spec_dir(
+    dir: &Path,
+    optional: bool,
+    out: &mut BTreeMap<String, RuntimeRecord>,
+) -> anyhow::Result<()> {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(
+                anyhow::Error::new(e).context(format!("read runtimes dir {}", dir.display()))
+            )
+        }
+    };
     while let Some(entry) = rd.next_entry().await? {
         let p = entry.path();
         // ConfigMap/Secret volume entries are symlinks; follow to the real file.
@@ -108,17 +180,49 @@ pub async fn load_catalog(dir: &Path) -> anyhow::Result<Vec<RuntimeRecord>> {
                 .map(|m| m.is_file())
                 .unwrap_or(false)
         {
-            out.push(load_one(&p, dir).await?);
+            let rec = load_one(&p, dir).await?;
+            out.insert(rec.fingerprint.clone(), rec);
         }
     }
-    if out.is_empty() {
-        return Err(anyhow!("no runtime specs found in {}", dir.display()));
-    }
-    Ok(out)
+    Ok(())
 }
 
-pub async fn sync_catalog(pool: &sqlx::PgPool, runtimes: &[RuntimeRecord]) -> anyhow::Result<()> {
+/// Loads runtime specs discovered from the static catalog dir and the writable runtime store dir.
+/// The static directory must be readable; the store directory is optional until first use.
+pub async fn load_catalog_with_store(
+    runtimes_dir: &Path,
+    store_dir: &Path,
+) -> anyhow::Result<Vec<RuntimeRecord>> {
+    let mut out = BTreeMap::new();
+    scan_spec_dir(runtimes_dir, false, &mut out).await?;
+    scan_spec_dir(store_dir, true, &mut out).await?;
+    if out.is_empty() {
+        return Err(anyhow!(
+            "no runtime specs found in {} or {}",
+            runtimes_dir.display(),
+            store_dir.display()
+        ));
+    }
+    Ok(out.into_values().collect())
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CatalogSync {
+    pub active: Vec<String>,
+    pub added: Vec<String>,
+    pub disabled: Vec<String>,
+}
+
+pub async fn sync_catalog(
+    pool: &sqlx::PgPool,
+    runtimes: &[RuntimeRecord],
+) -> anyhow::Result<CatalogSync> {
     let mut tx = pool.begin().await?;
+    let before: Vec<String> = sqlx::query_scalar(
+        "SELECT fingerprint FROM runtimes WHERE status='active' ORDER BY fingerprint",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     for r in runtimes {
         let jars = serde_json::to_value(&r.runtime_jars)?;
         sqlx::query(
@@ -162,8 +266,70 @@ pub async fn sync_catalog(pool: &sqlx::PgPool, runtimes: &[RuntimeRecord]) -> an
             .execute(&mut *tx)
             .await?;
     }
+    let active: Vec<String> = runtimes
+        .iter()
+        .map(|r| r.fingerprint.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let before_set: std::collections::BTreeSet<&String> = before.iter().collect();
+    let active_set: std::collections::BTreeSet<&String> = active.iter().collect();
+    let added = active
+        .iter()
+        .filter(|fp| !before_set.contains(*fp))
+        .cloned()
+        .collect();
+    let disabled = before
+        .iter()
+        .filter(|fp| !active_set.contains(*fp))
+        .cloned()
+        .collect();
     tx.commit().await?;
-    Ok(())
+    Ok(CatalogSync {
+        active,
+        added,
+        disabled,
+    })
+}
+
+pub async fn refresh_catalog(pool: &sqlx::PgPool, cfg: &Config) -> anyhow::Result<CatalogSync> {
+    let catalog = load_catalog_with_store(&cfg.runtimes_dir, &cfg.runtime_store_dir).await?;
+    sync_catalog(pool, &catalog).await
+}
+
+/// Spawns the periodic filesystem discovery loop for runtime specs (static + store dirs).
+pub fn spawn_discovery(cfg: Arc<Config>, pool: sqlx::PgPool) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval(Duration::from_secs(cfg.runtime_discovery_interval_seconds));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Startup already synced the catalog; consume the immediate first tick.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match refresh_catalog(&pool, &cfg).await {
+                Ok(sync) => {
+                    if !sync.added.is_empty() || !sync.disabled.is_empty() {
+                        tracing::info!(
+                            event = "runtime.refresh",
+                            active = sync.active.len(),
+                            added = ?sync.added,
+                            disabled = ?sync.disabled,
+                            "runtime catalog refreshed"
+                        );
+                    } else {
+                        tracing::debug!(active = sync.active.len(), "runtime catalog unchanged");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "runtime catalog refresh failed; keeping the previous catalog"
+                    );
+                }
+            }
+        }
+    })
 }
 
 pub async fn fetch_runtime(

@@ -183,9 +183,11 @@ identities (e.g., `tv-livingroom`), multiple active tokens for rotation. All res
 
 ### `GET /aot/v1/capabilities`
 
-Returns supported runtime fingerprints (synced from `OATMEAL_RUNTIMES_DIR`), allowed ISA/filter
+Returns supported runtime fingerprints (synced from `OATMEAL_RUNTIMES_DIR` and
+`OATMEAL_RUNTIME_STORE_DIR`, discovered periodically and after admin installs), allowed ISA/filter
 values, limits and supported features. Includes `prep_stamp` per runtime (the exact string the TV
-writes to `run/home/.cache/art/arm/.atl-prep`: `IMAGE` + boot.art/boot.oat sizes).
+writes to `run/home/.cache/art/arm/.atl-prep`: `IMAGE` + boot.art/boot.oat sizes). Multiple
+runtimes can be active concurrently; cache keys and artifacts are scoped by runtime fingerprint.
 
 ### Blobs
 
@@ -247,6 +249,30 @@ manifest.json
 
 `manifest.json` contains schema, cache key, runtime fingerprint + `prep_stamp`, appid/dex_path/APK
 sha, profile sha/format, compiler filter/dex2oat hash, per-file sha256/size, `created_at`.
+
+### Admin runtime install
+
+`POST /aot/v1/admin/runtimes/ipk` (admin actor only) — upload a WebOS-ATL IPK as the raw request
+body (`Content-Type: application/octet-stream`) to install its runtime without redeploying or
+editing a ConfigMap. The upload is streamed to `OATMEAL_RUNTIME_STORE_DIR/staging` with limit
+`OATMEAL_RUNTIME_IPK_MAX_BYTES`; the endpoint validates the Debian ar/IPK structure and package id,
+extracts only `usr/palm/applications/io.github.sarahahzub.webosatl/rt/` with path/symlink/size
+checks (limit `OATMEAL_RUNTIME_UNPACKED_MAX_BYTES`), converts `rt/atl/sys/lib/ld-linux.so.3` into the
+qemu-arm loader wrapper expected by the worker, computes the runtime fingerprint, atomically writes
+the payload and spec under `OATMEAL_RUNTIME_STORE_DIR`, and immediately refreshes the runtime
+catalog. Response `201` with `{"status":"added","runtime":{fingerprint,image,prep_stamp,...}}`, or
+`200` `{"status":"already_supported",...}` if that fingerprint is already active. Errors: `413`
+too large, `422 invalid_runtime_ipk`, `403` non-admin, `429` upload concurrency. Audited as
+`runtime.install`.
+
+Example:
+
+```sh
+curl -sS -X POST https://host/aot/v1/admin/runtimes/ipk \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @io.github.sarahahzub.webosatl_0.2.261_arm.ipk
+```
 
 ### Health/readiness and metadata
 
