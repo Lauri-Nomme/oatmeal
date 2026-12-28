@@ -149,3 +149,33 @@ Applied after this review (see repository history / deployed revision):
   routes only; `migrate` initContainers use `RuntimeDefault` seccomp/AppArmor; hostPath data is
   owned by uid `10001` and not world-readable. Dedicated narrow seccomp/AppArmor profiles and a
   NetworkPolicy remain open.
+
+---
+
+## Re-review status (after mitigation deployment)
+
+A second adversarial pass verified the deployed `b763417` build and the follow-up fixes:
+
+- **Symlink output exfiltration:** fixed and verified (O_NOFOLLOW + fd metadata/nlink/size checks;
+  unit regression test).
+- **Resource exhaustion:** `/tmp` tmpfs bound verified at configured 512 MiB; output sizes bounded
+  before reading; per-job disk monitor and CPU/RSS sampling live. Remaining bypasses found in the
+  re-review (unlinked open files, unreadable dirs, combined output memory) were addressed in
+  follow-up commits: unlinked open fds are included in workdir usage via `/proc/<pid>/fd`, unreadable
+  directories count as over-quota, and combined output size is checked against `artifact_max_bytes`.
+  Aggregate disk enforcement still relies on monitoring rather than filesystem project quotas.
+- **Legacy unsigned artifacts:** direct `GET /v1/artifacts/{key}` now rejects unsigned rows while
+  signing is enabled (404 + audit); idempotency replay of an unsigned artifact returns 409; existing
+  unsigned cache keys are recompiled/re-signed on the compile path. Covered by integration test.
+- **API private signing key:** API pods no longer mount or load the private key; only the worker
+  role loads it and validates it against `OATMEAL_ARTIFACT_SIGNING_PUBLIC_KEY`. The API receives
+  only the public key via capabilities.
+- **Pod hardening:** worker HTTP serves health routes only; migrate initContainers use
+  `RuntimeDefault` seccomp/AppArmor; `/data/oatmeal` is `2700` owned by uid `10001`; worker still
+  requires `Unconfined` seccomp/AppArmor for nested bubblewrap namespaces.
+- **Real client IPs:** `trusted_proxy_cidrs` is now parsed/validated at startup and used to resolve
+  client IPs from `X-Real-IP` (preferred, set by edge nginx) and `X-Forwarded-For` (right-to-left,
+  skipping trusted hops) only when the socket peer is trusted; direct/untrusted peers cannot spoof
+  headers. Integration test asserts audit `source_ip`.
+- **Still open:** API rate-limit/concurrency enforcement and streaming artifact downloads; per-actor
+  quotas; NetworkPolicy/PSA and digest-pinned images; narrow custom seccomp/AppArmor profiles.
